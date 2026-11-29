@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { supabase, authedFetch } from '@/lib/supabase';
-import { Building2, Loader2, LogOut, Search, Filter, X, Mail, MessageSquare, Send, ShieldCheck, Lock, Eye, Briefcase, Plus, Trash2, MapPin, FileText, RefreshCw, CheckCircle2, Paperclip, Clock, UserCheck, Users, UserPlus, Crown, Wallet } from 'lucide-react';
+import { Building2, Loader2, LogOut, Search, Filter, X, Mail, MessageSquare, Send, ShieldCheck, Lock, Eye, Briefcase, Plus, Trash2, MapPin, FileText, RefreshCw, CheckCircle2, Paperclip, Clock, UserCheck, Users, UserPlus, Crown, Wallet, Receipt } from 'lucide-react';
 import AtsBadge from '@/components/AtsBadge';
 import JobFieldsDropdown from '@/components/JobFieldsDropdown';
 import CVTemplateRenderer from '@/components/cv/CVTemplateRenderer';
@@ -512,6 +512,9 @@ export default function CompanyDashboard() {
             {featureFlags.show_company_payroll !== false && (
               <Link href="/company/payroll" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">Payroll</Link>
             )}
+            {featureFlags.show_company_payroll !== false && (
+              <Link href="/company/expenses" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">Expenses</Link>
+            )}
             <Link href="/company/billing" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">Billing</Link>
             <Link href="/" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">Candidate site</Link>
             <Link
@@ -613,6 +616,14 @@ export default function CompanyDashboard() {
                 className="flex items-center gap-1.5 rounded-xl border border-white/40 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/10"
               >
                 <Wallet size={14} /> Payroll
+              </Link>
+            )}
+            {featureFlags.show_company_payroll !== false && (
+              <Link
+                href="/company/expenses"
+                className="flex items-center gap-1.5 rounded-xl border border-white/40 px-3 py-2 text-xs font-bold text-white transition hover:bg-white/10"
+              >
+                <Receipt size={14} /> Expenses
               </Link>
             )}
           </div>

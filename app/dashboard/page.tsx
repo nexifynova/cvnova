@@ -10,7 +10,7 @@ import PlanBadge from '@/components/PlanBadge';
 import { getTemplate } from '@/lib/templates';
 import JobFieldsDropdown from '@/components/JobFieldsDropdown';
 import PayslipSheet, { payslipFromCompanySlip, printPayslip } from '@/components/company/PayslipSheet';
-import { formatPayPeriod, formatSalary, type EmployeePayslip } from '@/lib/payroll';
+import { formatPayPeriod, formatSalary, type DocumentCompanyShare, type EmployeePayslip } from '@/lib/payroll';
 
 // Plan name -> the app_settings column holding that plan's CV allowance
 const PLAN_CV_SETTING_KEY: Record<string, string> = {
@@ -40,6 +40,12 @@ export default function Dashboard() {
   const [replySending, setReplySending] = useState<string | null>(null);
   const [jobs, setJobs] = useState<any[]>([]);
   const [companies, setCompanies] = useState<any[]>([]);
+  // Phase 9 - checkbox sharing: one CV shared with many companies.
+  const [companyShareDoc, setCompanyShareDoc] = useState<any>(null);
+  const [companyShares, setCompanyShares] = useState<DocumentCompanyShare[]>([]);
+  const [shareCompanyIds, setShareCompanyIds] = useState<string[]>([]);
+  const [companyShareQuery, setCompanyShareQuery] = useState('');
+  const [savingCompanyShares, setSavingCompanyShares] = useState(false);
   const [applyingJob, setApplyingJob] = useState<string | null>(null);
   const [jobCvChoice, setJobCvChoice] = useState<Record<string, string>>({});
 
@@ -135,7 +141,7 @@ export default function Dashboard() {
     const { data: pays } = await supabase.from('payments').select('*').eq('user_id', user.id).eq('status', 'approved').order('created_at', { ascending: false });
     if (pays) setPayments(pays);
 
-    await Promise.all([loadAccountState(), loadInbox(), loadJobs(), loadCompanies(), loadPayslips()]);
+    await Promise.all([loadAccountState(), loadInbox(), loadJobs(), loadCompanies(), loadPayslips(), loadCompanyShares()]);
     
     setLoading(false);
   };
@@ -308,6 +314,73 @@ export default function Dashboard() {
       if (res.ok && Array.isArray(data.companies)) setCompanies(data.companies);
     } catch {
       /* listed-companies box not enabled */
+    }
+  };
+
+  // Phase 9 - which companies already received each CV (checkbox sharing).
+  const loadCompanyShares = async () => {
+    try {
+      const res = await authedFetch('/api/documents/company-shares');
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.shares)) setCompanyShares(data.shares);
+    } catch {
+      /* company sharing not enabled yet */
+    }
+  };
+
+  const sharesForDocument = (documentId: string) =>
+    companyShares.filter((share) => share.documentId === documentId);
+
+  const openCompanyShare = async (doc: any) => {
+    setCompanyShareDoc(doc);
+    setCompanyShareQuery('');
+    setShareCompanyIds(sharesForDocument(doc.id).map((share) => share.companyId));
+    if (companies.length === 0) await loadCompanies();
+  };
+
+  const toggleShareCompany = (companyId: string) => {
+    setShareCompanyIds((current) =>
+      current.includes(companyId) ? current.filter((id) => id !== companyId) : [...current, companyId],
+    );
+  };
+
+  /** Saves the whole checkbox selection for one CV (replace, not append). */
+  const saveCompanyShare = async () => {
+    if (!companyShareDoc) return;
+
+    if (shareCompanyIds.length > 0 && !consent.shareCv) {
+      const enabled = await saveConsent({ shareCv: true });
+      if (!enabled) return;
+    }
+
+    setSavingCompanyShares(true);
+    try {
+      const res = await authedFetch('/api/documents/company-shares', {
+        method: 'POST',
+        body: JSON.stringify({ documentId: companyShareDoc.id, companyIds: shareCompanyIds }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (data.error === 'consent_required') throw new Error('Turn on "Show my CV to companies" first.');
+        if (data.error === 'only_cv_documents_can_be_shared') throw new Error('Only CVs can be sent to companies.');
+        throw new Error(data.error || 'Could not save the company selection');
+      }
+
+      const saved: DocumentCompanyShare[] = Array.isArray(data.shares) ? data.shares : [];
+      setCompanyShares((current) => [
+        ...current.filter((share) => share.documentId !== companyShareDoc.id),
+        ...saved,
+      ]);
+      setCompanyShareDoc(null);
+      alert(
+        shareCompanyIds.length > 0
+          ? `Shared with ${shareCompanyIds.length} compan${shareCompanyIds.length === 1 ? 'y' : 'ies'}.`
+          : 'This CV is no longer shared with any company.',
+      );
+    } catch (err: any) {
+      alert(err?.message || 'Could not save the company selection');
+    } finally {
+      setSavingCompanyShares(false);
     }
   };
 
@@ -858,25 +931,42 @@ export default function Dashboard() {
                     <td className="px-6 py-4">{doc.document_type === 'CV' ? <AtsBadge tier={getTemplate(doc.template_name).ats} size="xs" /> : <span className="text-xs text-gray-400">—</span>}</td>
                     <td className="px-6 py-4">
                       {doc.document_type === 'CV' ? (
-                        <span
-                          title={
-                            consent.shareCv
-                              ? 'Visible to companies in your field'
-                              : 'Turn on "Show my CV to companies" in the Privacy & Consent Centre to share your CVs'
-                          }
-                          className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-bold ${
-                            consent.shareCv ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-500'
-                          }`}
-                        >
-                          {consent.shareCv ? <ShieldCheck size={12} /> : <EyeOff size={12} />}
-                          {consent.shareCv ? 'Shared' : 'Hidden'}
-                        </span>
+                        (() => {
+                          const shares = sharesForDocument(doc.id);
+                          return (
+                            <div className="flex flex-col items-start gap-1">
+                              <span
+                                title={
+                                  consent.shareCv
+                                    ? 'Visible to companies in your field'
+                                    : 'Turn on "Show my CV to companies" in the Privacy & Consent Centre to share your CVs'
+                                }
+                                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-bold ${
+                                  consent.shareCv ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-500'
+                                }`}
+                              >
+                                {consent.shareCv ? <ShieldCheck size={12} /> : <EyeOff size={12} />}
+                                {consent.shareCv ? 'Shared' : 'Hidden'}
+                              </span>
+                              {shares.length > 0 ? (
+                                <span className="text-[10px] font-semibold text-indigo-700" title={shares.map((s) => s.companyName).join(', ')}>
+                                  {shares.length} compan{shares.length === 1 ? 'y' : 'ies'}:{' '}
+                                  {shares.slice(0, 2).map((s) => s.companyName).join(', ')}
+                                  {shares.length > 2 ? ` +${shares.length - 2}` : ''}
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })()
                       ) : (
                         <span className="text-xs text-gray-400">N/A</span>
                       )}
                     </td>
                     <td className="px-6 py-4 flex gap-2">
                       <Link href={`/view/${doc.id}`} target="_blank" className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 font-medium bg-blue-50 px-3 py-1.5 rounded-lg transition"><ExternalLink size={14} /> View</Link>
+                      {doc.document_type === 'CV' ? (
+                        <button onClick={() => void openCompanyShare(doc)} className="inline-flex items-center gap-1 font-medium px-3 py-1.5 rounded-lg transition text-indigo-600 bg-indigo-50 hover:bg-indigo-100" title="Choose which companies can see this CV"><Building2 size={14} /> Companies</button>
+                      ) : null}
                       <button onClick={() => openShareModal(doc)} className={`inline-flex items-center gap-1 font-medium px-3 py-1.5 rounded-lg transition ${doc.is_shareable && doc.share_code ? 'text-green-600 bg-green-50 hover:bg-green-100' : 'text-gray-600 bg-gray-100 hover:bg-gray-200'}`} title="Share Document"><Share2 size={14} /> Share</button>
                       <button onClick={() => { setEmailingDoc(doc); setEmailTo(''); }} className="inline-flex items-center gap-1 text-purple-600 hover:text-purple-800 font-medium bg-purple-50 hover:bg-purple-100 px-3 py-1.5 rounded-lg transition" title="Email Document"><Mail size={14} /> Email</button>
                       <button onClick={() => handleDeleteDocument(doc.id)} className="inline-flex items-center gap-1 text-red-600 hover:text-red-800 font-medium bg-red-50 px-3 py-1.5 rounded-lg transition" title="Delete Document"><Trash2 size={14} /> Delete</button>
@@ -889,7 +979,125 @@ export default function Dashboard() {
           </div>
         </div>
       </main>
-            {/* RENAME MODAL */}
+            {/* COMPANY SHARE MODAL (Phase 9 - checkbox list) */}
+      {companyShareDoc && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-start gap-3 mb-1">
+              <div className="flex items-start gap-2">
+                <Building2 className="text-indigo-600 mt-0.5" size={20} />
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">Share CV with companies</h3>
+                  <p className="text-xs text-gray-500">
+                    {companyShareDoc.full_name} · tick every company that should receive this CV
+                  </p>
+                </div>
+              </div>
+              <button onClick={() => setCompanyShareDoc(null)} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
+            </div>
+
+            {!consent.shareCv && (
+              <p className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] font-semibold text-amber-900">
+                CV sharing is off. Saving a selection turns on &quot;Show my CV to companies&quot; in your Privacy &amp;
+                Consent Centre automatically.
+              </p>
+            )}
+
+            <div className="mt-3 relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={15} />
+              <input
+                value={companyShareQuery}
+                onChange={(e) => setCompanyShareQuery(e.target.value)}
+                placeholder="Search company, industry or country..."
+                className="w-full pl-9 pr-3 py-2 border rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div className="mt-2 flex items-center justify-between text-[11px] font-semibold text-gray-500">
+              <span>{shareCompanyIds.length} selected</span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShareCompanyIds(companies.map((company: any) => String(company.id)))}
+                  className="text-indigo-600 hover:text-indigo-800"
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShareCompanyIds([])}
+                  className="text-gray-500 hover:text-gray-700"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-2 max-h-64 overflow-y-auto rounded-xl border border-gray-100 divide-y divide-gray-100">
+              {companies.length === 0 ? (
+                <p className="p-6 text-center text-xs text-gray-500">
+                  No listed companies yet. Companies appear here once they register and are approved.
+                </p>
+              ) : (
+                companies
+                  .filter((company: any) => {
+                    const query = companyShareQuery.trim().toLowerCase();
+                    if (!query) return true;
+                    return [company.companyName, company.industry, company.country]
+                      .join(' ')
+                      .toLowerCase()
+                      .includes(query);
+                  })
+                  .map((company: any) => {
+                    const checked = shareCompanyIds.includes(String(company.id));
+                    return (
+                      <label
+                        key={company.id}
+                        className={`flex cursor-pointer items-start gap-3 px-3 py-2.5 transition ${
+                          checked ? 'bg-indigo-50/60' : 'hover:bg-gray-50'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleShareCompany(String(company.id))}
+                          className="mt-0.5 h-4 w-4 rounded text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span className="min-w-0">
+                          <span className="block truncate text-sm font-bold text-gray-900">
+                            {company.companyName || 'Company'}
+                          </span>
+                          <span className="block text-[11px] text-gray-500">
+                            {[company.industry, company.country].filter(Boolean).join(' · ') || 'No industry set'}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })
+              )}
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setCompanyShareDoc(null)}
+                className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded-lg font-bold"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => void saveCompanyShare()}
+                disabled={savingCompanyShares}
+                className="px-4 py-2 bg-indigo-600 text-white rounded-lg font-bold hover:bg-indigo-700 disabled:opacity-50 flex items-center gap-2"
+              >
+                {savingCompanyShares ? <Loader2 size={16} className="animate-spin" /> : <Building2 size={16} />}
+                {savingCompanyShares ? 'Saving...' : 'Save selection'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* RENAME MODAL */}
       {renamingDoc && (
         <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl p-6 w-full max-w-md">

@@ -1,20 +1,24 @@
 import { NextResponse } from 'next/server';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { resolveCompany } from '@/lib/company-server';
+import { loadPayrollSettings, resolveCompany } from '@/lib/company-server';
 import {
+  applyPayslipCalc,
   computePayslipTotals,
   mapCompanyPayslip,
   normalizePayslipAmounts,
+  normalizePayslipCalc,
   PAYSLIP_CURRENCIES,
   PAYSLIP_PERIOD_RE,
 } from '@/lib/payroll';
 
 /**
- * Phase 8 - Company payroll.
+ * Phase 8 / 9 - Company payroll.
  *
- * GET    lists every salary slip of the signed-in company (newest first).
+ * GET    lists every salary slip of the signed-in company (newest first) plus
+ *        the company's salary approver and the admin switches.
  * POST   creates / updates one slip per employee + month. Totals are always
- *        recomputed on the server, so a crafted request cannot inflate a slip.
+ *        recomputed on the server - including the Phase 9 overtime and absent
+ *        deductions - so a crafted request cannot inflate a slip.
  *        `share: true` publishes it to the employee's own dashboard (gated by
  *        the admin's `enable_payslip_sharing` switch).
  * DELETE removes a slip (a shared slip disappears from the employee dashboard).
@@ -45,7 +49,7 @@ export async function GET(req: Request) {
   if (!ctx.ok) return NextResponse.json({ error: ctx.error }, { status: ctx.status });
 
   try {
-    const [{ data, error }, flags] = await Promise.all([
+    const [{ data, error }, flags, settings] = await Promise.all([
       ctx.admin
         .from('company_payslips')
         .select('*')
@@ -54,12 +58,14 @@ export async function GET(req: Request) {
         .order('created_at', { ascending: false })
         .limit(500),
       loadFlags(ctx.admin),
+      loadPayrollSettings(ctx.admin, ctx.user.id),
     ]);
     if (error) throw error;
 
     return NextResponse.json({
       payslips: (data || []).map(mapCompanyPayslip),
       flags,
+      settings,
       company: { name: String(ctx.company.company_name || 'Company') },
     });
   } catch (error: any) {
@@ -125,11 +131,27 @@ export async function POST(req: Request) {
     }
 
     const amounts = normalizePayslipAmounts(body.amounts ?? body);
-    const totals = computePayslipTotals(amounts);
+    // A blank basic salary falls back to the salary appointed on the roster,
+    // so "Create slip" only needs the month for a normal employee.
+    if (amounts.basicSalary <= 0) {
+      const appointed = Number(employee.basic_salary) || 0;
+      if (appointed > 0) amounts.basicSalary = Math.round(appointed * 100) / 100;
+    }
+
+    // Phase 9 - the approver comes from the company setting, never the client.
+    const payrollSettings = await loadPayrollSettings(ctx.admin, ctx.user.id);
+    const calc = normalizePayslipCalc(body.calc ?? body, payPeriod, {
+      basicSalary: amounts.basicSalary,
+      approvedBy: payrollSettings.approverName,
+    });
+    // Auto-calculations run again here so a crafted request cannot invent an
+    // overtime amount or skip an absent-day deduction.
+    const finalAmounts = applyPayslipCalc(amounts, calc);
+    const totals = computePayslipTotals(finalAmounts);
     const requestedCurrency = String(body.currency || '').toUpperCase();
     const currency = (PAYSLIP_CURRENCIES as readonly string[]).includes(requestedCurrency)
       ? requestedCurrency
-      : 'PKR';
+      : String(employee.salary_currency || 'PKR').toUpperCase() || 'PKR';
     const notes = String(body.notes || '').slice(0, 500).trim();
 
     const payload: Record<string, any> = {
@@ -143,19 +165,30 @@ export async function POST(req: Request) {
       joined_on: employee.joined_on || null,
       pay_period: payPeriod,
       currency,
-      basic_salary: amounts.basicSalary,
-      house_rent_allowance: amounts.houseRentAllowance,
-      medical_allowance: amounts.medicalAllowance,
-      transport_allowance: amounts.transportAllowance,
-      other_allowance: amounts.otherAllowance,
-      bonus: amounts.bonus,
-      overtime: amounts.overtime,
-      eobi: amounts.eobi,
-      absent_deduction: amounts.absentDeduction,
-      other_deduction: amounts.otherDeduction,
+      basic_salary: finalAmounts.basicSalary,
+      house_rent_allowance: finalAmounts.houseRentAllowance,
+      medical_allowance: finalAmounts.medicalAllowance,
+      transport_allowance: finalAmounts.transportAllowance,
+      other_allowance: finalAmounts.otherAllowance,
+      bonus: finalAmounts.bonus,
+      overtime: finalAmounts.overtime,
+      eobi: finalAmounts.eobi,
+      absent_deduction: finalAmounts.absentDeduction,
+      advance_salary: finalAmounts.advanceSalary,
+      other_deduction: finalAmounts.otherDeduction,
       gross_salary: totals.grossSalary,
       total_deductions: totals.totalDeductions,
       net_salary: totals.netSalary,
+      // Phase 9 calculation inputs / print extras.
+      period_start: calc.periodStart || null,
+      period_end: calc.periodEnd || null,
+      overtime_hours: calc.overtimeHours,
+      overtime_minutes: calc.overtimeMinutes,
+      overtime_rate: calc.overtimeRate,
+      per_day_salary: calc.perDaySalary,
+      absent_days: calc.absentDays,
+      advance_date: calc.advanceDate || null,
+      approved_by: calc.approvedBy.slice(0, 120),
       notes,
       created_by: ctx.user.id,
     };

@@ -157,7 +157,7 @@ export async function GET(req: Request) {
       ctx.admin
         .from('company_employees')
         .select(
-          'id, emp_id, full_name, email, contact, applied_field, job_field_id, joined_on, employee_user_id, invite_sent_at, created_at',
+          'id, emp_id, full_name, email, contact, applied_field, job_field_id, joined_on, basic_salary, salary_currency, employee_user_id, invite_sent_at, created_at',
         )
         .eq('company_id', ctx.user.id)
         .order('joined_on', { ascending: false })
@@ -226,6 +226,9 @@ export async function POST(req: Request) {
     const appliedFieldInput = String(body?.appliedField || '').trim().slice(0, 80);
     const rawFieldId = String(body?.jobFieldId || '').trim();
     const joinedOn = String(body?.joinedOn || '').trim();
+    // Phase 9 - appointed basic salary (optional at creation).
+    const basicSalary = Math.round((Number(body?.basicSalary) || 0) * 100) / 100;
+    const salaryCurrency = String(body?.salaryCurrency || 'PKR').trim().toUpperCase().slice(0, 8) || 'PKR';
 
     if (fullName.length < 2) {
       return NextResponse.json({ error: 'employee_name_required' }, { status: 400 });
@@ -328,6 +331,8 @@ export async function POST(req: Request) {
           applied_field: appliedField || null,
           job_field_id: jobFieldId,
           joined_on: joinedOn || new Date().toISOString().slice(0, 10),
+          basic_salary: basicSalary > 0 ? basicSalary : 0,
+          salary_currency: salaryCurrency,
         })
         .select('*')
         .maybeSingle();
@@ -452,6 +457,21 @@ export async function PATCH(req: Request) {
         return NextResponse.json({ error: 'invalid_joining_date' }, { status: 400 });
       }
       if (joinedOn) patch.joined_on = joinedOn;
+    }
+
+    // Phase 9 - "Appointed at basic salary" (the increments flow writes the
+    // same column, so editing here is simply the starting salary correction).
+    if (body?.basicSalary !== undefined) {
+      const salary = Number(body.basicSalary);
+      if (!Number.isFinite(salary) || salary < 0) {
+        return NextResponse.json({ error: 'invalid_basic_salary' }, { status: 400 });
+      }
+      patch.basic_salary = Math.round(salary * 100) / 100;
+    }
+
+    if (body?.salaryCurrency !== undefined) {
+      const code = String(body.salaryCurrency || '').trim().toUpperCase().slice(0, 8);
+      if (code) patch.salary_currency = code;
     }
 
     if (!Object.keys(patch).length) {

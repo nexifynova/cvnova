@@ -1,6 +1,7 @@
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import { createAdminClient, getUserFromRequest, isCompanyUser } from './supabase-admin';
 import { canExposeDocument, getConsent, type ProfileLike } from './account-status';
+import type { CompanyPayrollSettings } from './payroll';
 
 export type CompanyContext =
   | { ok: true; user: User; company: any; admin: SupabaseClient }
@@ -20,6 +21,25 @@ export async function resolveCompany(req: Request): Promise<CompanyContext> {
   if (company.is_disabled === true) return { ok: false, status: 403, error: 'company_account_disabled' };
 
   return { ok: true, user, company, admin };
+}
+
+/**
+ * Phase 9 - the company's single salary approver, printed on every slip.
+ * Missing row = empty strings, so payroll keeps working before it is set.
+ */
+export async function loadPayrollSettings(
+  admin: SupabaseClient,
+  companyId: string,
+): Promise<CompanyPayrollSettings> {
+  const { data } = await admin
+    .from('company_payroll_settings')
+    .select('approver_name, approver_designation')
+    .eq('company_id', companyId)
+    .maybeSingle();
+  return {
+    approverName: String((data as any)?.approver_name || '').trim(),
+    approverDesignation: String((data as any)?.approver_designation || '').trim(),
+  };
 }
 
 export async function loadCandidateProfile(

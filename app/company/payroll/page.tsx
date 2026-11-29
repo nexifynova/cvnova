@@ -7,16 +7,19 @@ import {
   AlertCircle,
   BadgeCheck,
   Building2,
+  CalendarDays,
   FileText,
   Loader2,
   LogOut,
   Printer,
+  Receipt,
   RefreshCw,
   Save,
   Search,
   Share2,
   ShieldCheck,
   Trash2,
+  UserCheck,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -26,6 +29,10 @@ import { formatJoinedOn, type CompanyEmployee } from '@/lib/company-employees';
 import {
   EMPTY_PAYSLIP_AMOUNTS,
   PAYSLIP_CURRENCIES,
+  applyPayslipCalc,
+  calcAbsentDeduction,
+  calcOvertimeAmount,
+  calcPerDaySalary,
   computePayslipTotals,
   currentPayPeriod,
   findPayslip,
@@ -33,25 +40,42 @@ import {
   formatSalary,
   latestPayslipByEmployee,
   money,
+  monthBounds,
+  overtimeHoursDecimal,
+  payPeriodDays,
   type CompanyPayslip,
   type PayslipAmounts,
+  type PayslipCalc,
 } from '@/lib/payroll';
 
 /**
- * Phase 8 - /company/payroll
+ * Phase 8 / 9 - /company/payroll
  *
  * The recruiter's payroll desk: pick an employee from the compliance roster,
- * choose the pay month, type the salary parts and the slip is generated live on
- * the right. Save keeps it internal, "Save & share" publishes it to the
- * employee's own dashboard ("My Payslips"), and Print sends the sheet alone to
- * the printer via the shared `printPayslip()` helper.
+ * choose the pay month and the salary date range, log overtime / absent days /
+ * an advance salary (all auto-calculated), type the remaining salary parts and
+ * the slip is generated live on the right. Save keeps it internal,
+ * "Save & share" publishes it to the employee's own dashboard ("My Payslips"),
+ * and Print sends the sheet alone to the printer via `printPayslip()`.
  *
- * Totals are recomputed once more on the server, so nothing here is trusted.
+ * The salary approver is a single company-level setting printed above the
+ * signature line. Totals are recomputed once more on the server, so nothing
+ * here is trusted.
  */
 
 type Flags = { payroll: boolean; payslipSharing: boolean; employeeCv: boolean };
 
 type AmountForm = Record<keyof PayslipAmounts, string>;
+
+type CalcForm = {
+  periodStart: string;
+  periodEnd: string;
+  overtimeHours: string;
+  overtimeMinutes: string;
+  overtimeRate: string;
+  absentDays: string;
+  advanceDate: string;
+};
 
 const AMOUNT_KEYS = Object.keys(EMPTY_PAYSLIP_AMOUNTS) as (keyof PayslipAmounts)[];
 
@@ -62,12 +86,10 @@ const EARNINGS: { key: keyof PayslipAmounts; label: string }[] = [
   { key: 'transportAllowance', label: 'Transport allowance' },
   { key: 'otherAllowance', label: 'Other allowance' },
   { key: 'bonus', label: 'Bonus' },
-  { key: 'overtime', label: 'Overtime' },
 ];
 
 const DEDUCTIONS: { key: keyof PayslipAmounts; label: string }[] = [
   { key: 'eobi', label: 'EOBI / social security' },
-  { key: 'absentDeduction', label: 'Absent deduction' },
   { key: 'otherDeduction', label: 'Other deduction' },
 ];
 
@@ -83,6 +105,28 @@ const formFromAmounts = (amounts?: PayslipAmounts): AmountForm => {
     const value = amounts?.[key] ?? 0;
     form[key] = value ? String(value) : '';
   }
+  return form;
+};
+
+const blankCalcForm = (periodStart = '', periodEnd = ''): CalcForm => ({
+  periodStart,
+  periodEnd,
+  overtimeHours: '',
+  overtimeMinutes: '',
+  overtimeRate: '',
+  absentDays: '',
+  advanceDate: '',
+});
+
+const calcFormFromCalc = (calc?: PayslipCalc, payPeriod = ''): CalcForm => {
+  const bounds = monthBounds(payPeriod);
+  const form = blankCalcForm(calc?.periodStart || bounds.start, calc?.periodEnd || bounds.end);
+  const numberText = (value?: number) => (value && value > 0 ? String(value) : '');
+  form.overtimeHours = numberText(calc?.overtimeHours);
+  form.overtimeMinutes = numberText(calc?.overtimeMinutes);
+  form.overtimeRate = numberText(calc?.overtimeRate);
+  form.absentDays = numberText(calc?.absentDays);
+  form.advanceDate = calc?.advanceDate || '';
   return form;
 };
 
@@ -102,8 +146,14 @@ export default function CompanyPayrollPage() {
   const [payPeriod, setPayPeriod] = useState('');
   const [currency, setCurrency] = useState<string>('PKR');
   const [form, setForm] = useState<AmountForm>(blankForm);
+  const [calcForm, setCalcForm] = useState<CalcForm>(() => blankCalcForm());
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState<'' | 'save' | 'share'>('');
+
+  // Phase 9 - the single company salary approver.
+  const [approverName, setApproverName] = useState('');
+  const [approverDesignation, setApproverDesignation] = useState('');
+  const [savingApprover, setSavingApprover] = useState(false);
   const [deletingId, setDeletingId] = useState('');
 
   const loadEmployees = async () => {
@@ -124,6 +174,11 @@ export default function CompanyPayrollPage() {
     setPayslips(Array.isArray(data.payslips) ? data.payslips : []);
     if (data.flags) setFlags(data.flags);
     if (data.company?.name) setCompanyName(data.company.name);
+    // Phase 9 - the approver is stored once per company.
+    if (data.settings) {
+      setApproverName(String(data.settings.approverName || ''));
+      setApproverDesignation(String(data.settings.approverDesignation || ''));
+    }
   };
 
   useEffect(() => {
@@ -161,6 +216,8 @@ export default function CompanyPayrollPage() {
     setForm(formFromAmounts(slip?.amounts));
     setNotes(slip?.notes || '');
     if (slip?.currency) setCurrency(slip.currency);
+    // Phase 9 - the saved date range / OT / absent / advance reload too.
+    setCalcForm(calcFormFromCalc(slip?.calc, payPeriod));
   }, [selectedId, payPeriod, payslips]);
 
   const logout = async () => {
@@ -178,20 +235,58 @@ export default function CompanyPayrollPage() {
     [payslips, selectedId, payPeriod],
   );
 
-  const amounts = useMemo(() => {
+  const baseAmounts = useMemo(() => {
     const next = {} as PayslipAmounts;
     for (const key of AMOUNT_KEYS) next[key] = money(form[key]);
     return next;
   }, [form]);
 
+  /** Days the basic salary is spread over (date range, else calendar month). */
+  const salaryDays = useMemo(
+    () => payPeriodDays(calcForm.periodStart, calcForm.periodEnd, payPeriod),
+    [calcForm.periodStart, calcForm.periodEnd, payPeriod],
+  );
+
+  /** Phase 9 - everything the server will recompute, derived live for preview. */
+  const calc = useMemo<PayslipCalc>(() => {
+    const perDaySalary = calcPerDaySalary(baseAmounts.basicSalary, salaryDays);
+    return {
+      periodStart: calcForm.periodStart,
+      periodEnd: calcForm.periodEnd,
+      overtimeHours: money(calcForm.overtimeHours),
+      overtimeMinutes: Math.min(59, Math.max(0, Math.round(Number(calcForm.overtimeMinutes) || 0))),
+      overtimeRate: money(calcForm.overtimeRate),
+      perDaySalary,
+      absentDays: money(calcForm.absentDays),
+      advanceDate: calcForm.advanceDate,
+      approvedBy: approverName,
+    };
+  }, [calcForm, baseAmounts.basicSalary, salaryDays, approverName]);
+
+  // Overtime and the absent deduction are derived, never typed by hand.
+  const amounts = useMemo(() => applyPayslipCalc(baseAmounts, calc), [baseAmounts, calc]);
+
   const totals = useMemo(() => computePayslipTotals(amounts), [amounts]);
+
+  const overtimePreview = useMemo(
+    () => calcOvertimeAmount(calc.overtimeRate, calc.overtimeHours, calc.overtimeMinutes),
+    [calc.overtimeRate, calc.overtimeHours, calc.overtimeMinutes],
+  );
+
+  const absentPreview = useMemo(
+    () => calcAbsentDeduction(calc.perDaySalary, calc.absentDays),
+    [calc.perDaySalary, calc.absentDays],
+  );
 
   const latest = useMemo(() => latestPayslipByEmployee(payslips), [payslips]);
 
   const sheet = useMemo(() => {
     if (!selectedEmployee || !payPeriod) return null;
-    return payslipDraft(selectedEmployee, companyName, payPeriod, currency, amounts, totals, notes);
-  }, [selectedEmployee, companyName, payPeriod, currency, amounts, totals, notes]);
+    return payslipDraft(selectedEmployee, companyName, payPeriod, currency, amounts, totals, notes, {
+      calc,
+      isShared: savedSlip?.isShared,
+    });
+  }, [selectedEmployee, companyName, payPeriod, currency, amounts, totals, notes, calc, savedSlip?.isShared]);
 
   const visibleEmployees = useMemo(() => {
     const search = query.trim().toLowerCase();
@@ -247,6 +342,7 @@ export default function CompanyPayrollPage() {
           currency,
           notes,
           amounts,
+          calc,
           share,
         }),
       });
@@ -285,6 +381,39 @@ export default function CompanyPayrollPage() {
       setError(err?.message || 'Could not save the salary slip');
     } finally {
       setSaving('');
+    }
+  };
+
+  /** Phase 9 - stores the single salary approver for the whole company. */
+  const saveApprover = async () => {
+    const name = approverName.trim();
+    if (!name) {
+      setError('Write the name of the person who approves the salary.');
+      return;
+    }
+    setSavingApprover(true);
+    setError('');
+    setFlash('');
+    try {
+      const res = await authedFetch('/api/company/payroll-settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ approverName: name, approverDesignation }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          data.error === 'approver_name_required'
+            ? 'Write the name of the person who approves the salary.'
+            : data.error || 'Could not save the salary approver',
+        );
+      }
+      setApproverName(String(data.settings?.approverName || name));
+      setApproverDesignation(String(data.settings?.approverDesignation || ''));
+      setFlash('Salary approver saved. Every slip you print now shows this name above the signature line.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not save the salary approver');
+    } finally {
+      setSavingApprover(false);
     }
   };
 
@@ -327,6 +456,7 @@ export default function CompanyPayrollPage() {
     setPayPeriod(slip.payPeriod);
     setCurrency(slip.currency || 'PKR');
     setForm(formFromAmounts(slip.amounts));
+    setCalcForm(calcFormFromCalc(slip.calc, slip.payPeriod));
     setNotes(slip.notes);
   };
 
@@ -366,6 +496,9 @@ export default function CompanyPayrollPage() {
             <Link href="/company/employees" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
               Our employees
             </Link>
+            <Link href="/company/expenses" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
+              Expenses
+            </Link>
             <Link href="/company/billing" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
               Billing
             </Link>
@@ -394,6 +527,12 @@ export default function CompanyPayrollPage() {
               className="flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-gray-700 transition hover:bg-gray-50"
             >
               <Users size={14} /> Our employees
+            </Link>
+            <Link
+              href="/company/expenses"
+              className="flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-gray-700 transition hover:bg-gray-50"
+            >
+              <Receipt size={14} /> Expenses report
             </Link>
             <button
               type="button"
@@ -431,6 +570,53 @@ export default function CompanyPayrollPage() {
                 <p>{error}</p>
               </div>
             ) : null}
+
+            <div className="mb-4 rounded-2xl border border-gray-100 bg-white p-5 shadow-sm">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <UserCheck className="text-blue-600" size={19} />
+                  <h2 className="text-lg font-bold text-gray-900">Salary approver</h2>
+                </div>
+                <p className="text-[11px] text-gray-500">
+                  Written once for the whole company · printed above “Signature and stamp by authorized person/entity”
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-[2fr_1.4fr_auto] sm:items-end">
+                <label className="block">
+                  <span className="mb-1 block text-[11px] font-bold uppercase tracking-wide text-gray-500">
+                    Concern person who approves the salary
+                  </span>
+                  <input
+                    value={approverName}
+                    onChange={(event) => setApproverName(event.target.value)}
+                    maxLength={120}
+                    placeholder="e.g. Fatima Malik"
+                    className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[11px] font-bold uppercase tracking-wide text-gray-500">
+                    Designation (optional)
+                  </span>
+                  <input
+                    value={approverDesignation}
+                    onChange={(event) => setApproverDesignation(event.target.value)}
+                    maxLength={120}
+                    placeholder="e.g. HR Manager"
+                    className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void saveApprover()}
+                  disabled={savingApprover}
+                  className="flex items-center justify-center gap-1.5 rounded-xl bg-gray-900 px-4 py-2 text-xs font-bold text-white transition hover:bg-black disabled:opacity-50"
+                >
+                  {savingApprover ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                  Save approver
+                </button>
+              </div>
+            </div>
 
             <div className="rounded-2xl border border-gray-100 bg-white p-5 shadow-sm">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
@@ -492,6 +678,153 @@ export default function CompanyPayrollPage() {
                 </label>
               </div>
 
+              {/* Phase 9 - salary date range, overtime, absent days and advance salary. */}
+              <div className="mt-3 rounded-xl border border-gray-100 bg-gray-50/70 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <CalendarDays size={14} className="text-blue-600" />
+                    <p className="text-[10px] font-extrabold uppercase tracking-wider text-gray-600">
+                      Date range · overtime · absences · advance
+                    </p>
+                  </div>
+                  <p className="text-[10px] font-semibold text-gray-500">
+                    {salaryDays} salary days · per day {formatSalary(calc.perDaySalary, currency)}
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">From</span>
+                    <input
+                      type="date"
+                      value={calcForm.periodStart}
+                      onChange={(event) => setCalcForm((current) => ({ ...current, periodStart: event.target.value }))}
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">To</span>
+                    <input
+                      type="date"
+                      value={calcForm.periodEnd}
+                      onChange={(event) => setCalcForm((current) => ({ ...current, periodEnd: event.target.value }))}
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">OT hours</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={calcForm.overtimeHours}
+                      onChange={(event) =>
+                        setCalcForm((current) => ({
+                          ...current,
+                          overtimeHours: event.target.value.replace(/[^0-9.]/g, ''),
+                        }))
+                      }
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">OT minutes</span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={calcForm.overtimeMinutes}
+                      onChange={(event) =>
+                        setCalcForm((current) => ({
+                          ...current,
+                          overtimeMinutes: event.target.value.replace(/[^0-9]/g, '').slice(0, 2),
+                        }))
+                      }
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                      OT rate / hour
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={calcForm.overtimeRate}
+                      onChange={(event) =>
+                        setCalcForm((current) => ({
+                          ...current,
+                          overtimeRate: event.target.value.replace(/[^0-9.]/g, ''),
+                        }))
+                      }
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">Absent days</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={calcForm.absentDays}
+                      onChange={(event) =>
+                        setCalcForm((current) => ({
+                          ...current,
+                          absentDays: event.target.value.replace(/[^0-9.]/g, ''),
+                        }))
+                      }
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                      Advance salary
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={form.advanceSalary}
+                      onChange={(event) => setAmount('advanceSalary', event.target.value)}
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                      Advance paid on
+                    </span>
+                    <input
+                      type="date"
+                      value={calcForm.advanceDate}
+                      onChange={(event) => setCalcForm((current) => ({ ...current, advanceDate: event.target.value }))}
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </label>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] font-semibold text-gray-500">
+                  <span>
+                    Overtime auto: <b className="text-emerald-700">{formatSalary(overtimePreview, currency)}</b>
+                    {calc.overtimeRate > 0 ? (
+                      <span className="text-gray-400">
+                        {' '}
+                        ({overtimeHoursDecimal(calc.overtimeHours, calc.overtimeMinutes)} h @{' '}
+                        {formatSalary(calc.overtimeRate, currency)}/hr)
+                      </span>
+                    ) : null}
+                  </span>
+                  <span>
+                    Absent auto: <b className="text-red-600">{formatSalary(absentPreview, currency)}</b>
+                    {calc.absentDays > 0 ? (
+                      <span className="text-gray-400">
+                        {' '}
+                        ({calc.absentDays} day{calc.absentDays === 1 ? '' : 's'} ×{' '}
+                        {formatSalary(calc.perDaySalary, currency)})
+                      </span>
+                    ) : null}
+                  </span>
+                </div>
+              </div>
+
               <div className="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2">
                 <div>
                   <p className="mb-2 border-b border-gray-100 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
@@ -511,6 +844,14 @@ export default function CompanyPayrollPage() {
                         />
                       </div>
                     ))}
+                    <div className="mt-1 flex items-center justify-between gap-2 rounded-lg bg-emerald-50 px-2 py-1.5">
+                      <span className="text-xs font-bold text-emerald-800">
+                        Overtime (auto{calc.overtimeRate > 0 ? ` @ ${formatSalary(calc.overtimeRate, currency)}/hr` : ''})
+                      </span>
+                      <span className="text-sm font-extrabold tabular-nums text-emerald-800">
+                        {formatSalary(amounts.overtime, currency)}
+                      </span>
+                    </div>
                   </div>
                 </div>
                 <div>
@@ -531,6 +872,20 @@ export default function CompanyPayrollPage() {
                         />
                       </div>
                     ))}
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-red-50 px-2 py-1.5">
+                      <span className="text-xs font-bold text-red-700">
+                        Absent deduction (auto{calc.absentDays > 0 ? ` · ${calc.absentDays} day${calc.absentDays === 1 ? '' : 's'}` : ''})
+                      </span>
+                      <span className="text-sm font-extrabold tabular-nums text-red-700">
+                        {formatSalary(amounts.absentDeduction, currency)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-red-50 px-2 py-1.5">
+                      <span className="text-xs font-bold text-red-700">Advance salary</span>
+                      <span className="text-sm font-extrabold tabular-nums text-red-700">
+                        {formatSalary(amounts.advanceSalary, currency)}
+                      </span>
+                    </div>
                   </div>
                   <label className="mt-3 block">
                     <span className="mb-1 block text-[10px] font-extrabold uppercase tracking-wider text-gray-400">

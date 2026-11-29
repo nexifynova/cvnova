@@ -16,6 +16,9 @@ export type CompanyEmployee = {
   appliedField: string;
   /** YYYY-MM-DD (date column, no timezone shifting). */
   joinedOn: string;
+  /** Phase 9 - "Appointed at basic salary" (monthly basic, no allowances). */
+  basicSalary: number;
+  salaryCurrency: string;
   employeeUserId: string | null;
   inviteSentAt: string | null;
   createdAt: string;
@@ -28,6 +31,13 @@ export const EMPLOYEE_CREATE_LOCKED_MESSAGE =
   "Please purchase a plan to create your employees' CVs.";
 
 const toText = (value: unknown): string => String(value ?? '').trim();
+
+/** Non-negative, two-decimal money value (mirrors lib/payroll.ts). */
+const money = (value: unknown): number => {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return Math.round(parsed * 100) / 100;
+};
 
 const toDateOnly = (value: unknown): string => {
   const raw = toText(value);
@@ -45,6 +55,8 @@ export function mapCompanyEmployee(row: any): CompanyEmployee {
     contact: toText(row?.contact),
     appliedField: toText(row?.applied_field),
     joinedOn: toDateOnly(row?.joined_on),
+    basicSalary: money(row?.basic_salary),
+    salaryCurrency: toText(row?.salary_currency).toUpperCase() || 'PKR',
     employeeUserId: row?.employee_user_id ? String(row.employee_user_id) : null,
     inviteSentAt: row?.invite_sent_at ? String(row.invite_sent_at) : null,
     createdAt: row?.created_at ? String(row.created_at) : '',

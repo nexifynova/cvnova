@@ -19,7 +19,65 @@ export type PayslipAmounts = {
   overtime: number;
   eobi: number;
   absentDeduction: number;
+  /** Phase 9 - advance salary already paid, recovered from this month. */
+  advanceSalary: number;
   otherDeduction: number;
+};
+
+/** Phase 9 - the calculation inputs stored next to the amounts. */
+export type PayslipCalc = {
+  /** YYYY-MM-DD, inclusive salary date range. */
+  periodStart: string;
+  periodEnd: string;
+  overtimeHours: number;
+  overtimeMinutes: number;
+  /** Hourly overtime rate. */
+  overtimeRate: number;
+  /** Snapshot of basicSalary / days in the pay period. */
+  perDaySalary: number;
+  absentDays: number;
+  advanceDate: string;
+  /** Concern person who approved the salary (company-level setting). */
+  approvedBy: string;
+};
+
+/** The single per-company salary approver. */
+export type CompanyPayrollSettings = {
+  approverName: string;
+  approverDesignation: string;
+};
+
+/** Phase 9 - one saved salary increment (Previous + Increment = Current). */
+export type EmployeeIncrement = {
+  id: string;
+  employeeId: string;
+  /** YYYY-MM-DD the new salary starts from. */
+  effectiveDate: string;
+  previousSalary: number;
+  incrementPercent: number;
+  incrementAmount: number;
+  newSalary: number;
+  notes: string;
+  createdAt: string;
+};
+
+/** Phase 9 - a non-salary company expense for one month. */
+export type CompanyOverhead = {
+  id: string;
+  /** YYYY-MM */
+  period: string;
+  label: string;
+  amount: number;
+  notes: string;
+  createdAt: string;
+};
+
+/** Phase 9 - one CV shared with one company (checkbox list on /dashboard). */
+export type DocumentCompanyShare = {
+  documentId: string;
+  companyId: string;
+  companyName: string;
+  sharedAt: string;
 };
 
 export type PayslipTotals = {
@@ -43,6 +101,8 @@ export type CompanyPayslip = {
   grossSalary: number;
   totalDeductions: number;
   netSalary: number;
+  /** Phase 9 calculation inputs (all default to 0 / '' on legacy slips). */
+  calc: PayslipCalc;
   notes: string;
   isShared: boolean;
   sharedAt: string | null;
@@ -63,7 +123,20 @@ export const EMPTY_PAYSLIP_AMOUNTS: PayslipAmounts = {
   overtime: 0,
   eobi: 0,
   absentDeduction: 0,
+  advanceSalary: 0,
   otherDeduction: 0,
+};
+
+export const EMPTY_PAYSLIP_CALC: PayslipCalc = {
+  periodStart: '',
+  periodEnd: '',
+  overtimeHours: 0,
+  overtimeMinutes: 0,
+  overtimeRate: 0,
+  perDaySalary: 0,
+  absentDays: 0,
+  advanceDate: '',
+  approvedBy: '',
 };
 
 /** `YYYY-MM` - the value an `<input type="month">` produces. */
@@ -99,7 +172,7 @@ const round2 = (value: number): number => Math.round(value * 100) / 100;
 /**
  * Salary formula used by both the form preview and the API:
  *   gross      = basic + allowances + bonus + overtime
- *   deductions = EOBI + absent deduction + other deduction
+ *   deductions = EOBI + absent deduction + advance salary + other deduction
  *   net        = gross - deductions
  */
 export function computePayslipTotals(input: Partial<PayslipAmounts>): PayslipTotals {
@@ -113,7 +186,10 @@ export function computePayslipTotals(input: Partial<PayslipAmounts>): PayslipTot
       money(input.overtime),
   );
   const totalDeductions = round2(
-    money(input.eobi) + money(input.absentDeduction) + money(input.otherDeduction),
+    money(input.eobi) +
+      money(input.absentDeduction) +
+      money(input.advanceSalary) +
+      money(input.otherDeduction),
   );
   return { grossSalary, totalDeductions, netSalary: round2(grossSalary - totalDeductions) };
 }
@@ -132,6 +208,7 @@ export function normalizePayslipAmounts(input: any): PayslipAmounts {
     overtime: pick('overtime', 'overtime'),
     eobi: pick('eobi', 'eobi'),
     absentDeduction: pick('absentDeduction', 'absent_deduction'),
+    advanceSalary: pick('advanceSalary', 'advance_salary'),
     otherDeduction: pick('otherDeduction', 'other_deduction'),
   };
 }
@@ -151,6 +228,8 @@ export function mapCompanyPayslip(row: any): CompanyPayslip {
   const computed = computePayslipTotals(amounts);
   const stored = (value: unknown, fallback: number) =>
     value === null || value === undefined || value === '' ? fallback : money(value);
+  const rowPeriod = toText(row?.pay_period);
+  const bounds = monthBounds(rowPeriod);
   return {
     id: String(row?.id || ''),
     employeeId: row?.employee_id ? String(row.employee_id) : '',
@@ -167,6 +246,18 @@ export function mapCompanyPayslip(row: any): CompanyPayslip {
     grossSalary: stored(row?.gross_salary, computed.grossSalary),
     totalDeductions: stored(row?.total_deductions, computed.totalDeductions),
     netSalary: stored(row?.net_salary, computed.netSalary),
+    calc: {
+      // Legacy slips saved before Phase 9 fall back to the calendar month.
+      periodStart: toDateOnly(row?.period_start) || bounds.start,
+      periodEnd: toDateOnly(row?.period_end) || bounds.end,
+      overtimeHours: money(row?.overtime_hours),
+      overtimeMinutes: Math.min(59, Math.max(0, Math.round(Number(row?.overtime_minutes) || 0))),
+      overtimeRate: money(row?.overtime_rate),
+      perDaySalary: money(row?.per_day_salary),
+      absentDays: money(row?.absent_days),
+      advanceDate: toDateOnly(row?.advance_date),
+      approvedBy: toText(row?.approved_by),
+    },
     notes: toText(row?.notes),
     isShared: row?.is_shared === true,
     sharedAt: row?.shared_at ? String(row.shared_at) : null,
@@ -189,6 +280,48 @@ const MONTH_NAMES = [
   'November',
   'December',
 ];
+
+/** Row -> view model for one saved salary increment. */
+export function mapEmployeeIncrement(row: any): EmployeeIncrement {
+  return {
+    id: String(row?.id || ''),
+    employeeId: row?.employee_id ? String(row.employee_id) : '',
+    effectiveDate: toDateOnly(row?.effective_date),
+    previousSalary: money(row?.previous_salary),
+    incrementPercent: money(row?.increment_percent),
+    incrementAmount: money(row?.increment_amount),
+    newSalary: money(row?.new_salary),
+    notes: toText(row?.notes),
+    createdAt: row?.created_at ? String(row.created_at) : '',
+  };
+}
+
+/** Row -> view model for one month-wise overhead. */
+export function mapCompanyOverhead(row: any): CompanyOverhead {
+  return {
+    id: String(row?.id || ''),
+    period: toText(row?.period),
+    label: toText(row?.label) || 'Overhead',
+    amount: money(row?.amount),
+    notes: toText(row?.notes),
+    createdAt: row?.created_at ? String(row.created_at) : '',
+  };
+}
+
+/** Increments grouped by employee, newest effective date first. */
+export function incrementsByEmployee(increments: EmployeeIncrement[]): Map<string, EmployeeIncrement[]> {
+  const grouped = new Map<string, EmployeeIncrement[]>();
+  for (const increment of increments) {
+    if (!increment.employeeId) continue;
+    const list = grouped.get(increment.employeeId);
+    if (list) list.push(increment);
+    else grouped.set(increment.employeeId, [increment]);
+  }
+  for (const list of grouped.values()) {
+    list.sort((a, b) => (a.effectiveDate < b.effectiveDate ? 1 : a.effectiveDate > b.effectiveDate ? -1 : 0));
+  }
+  return grouped;
+}
 
 /** "2026-11" -> "November 2026" (timezone safe, no Date parsing). */
 export function formatPayPeriod(value: string): string {
@@ -243,4 +376,191 @@ export function findPayslip(
   payPeriod: string,
 ): CompanyPayslip | undefined {
   return payslips.find((slip) => slip.employeeId === employeeId && slip.payPeriod === payPeriod);
+}
+
+/* ------------------------------------------------------------------ *
+ * Phase 9 - date ranges, overtime, absent days, advance salary and
+ * salary increments. All pure so the form preview and the API agree.
+ * ------------------------------------------------------------------ */
+
+export const PAYSLIP_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const toInt = (value: unknown, min: number, max: number): number => {
+  const parsed = Math.round(Number(value) || 0);
+  if (!Number.isFinite(parsed)) return min;
+  return Math.min(max, Math.max(min, parsed));
+};
+
+/** Calendar days in a month - no Date object, so SSR/prerender is stable. */
+export function daysInMonth(year: number, month: number): number {
+  if (!year || month < 1 || month > 12) return 30;
+  if (month === 2) return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 29 : 28;
+  return [4, 6, 9, 11].includes(month) ? 30 : 31;
+}
+
+/** "2026-11" -> { start: '2026-11-01', end: '2026-11-30', days: 30 }. */
+export function monthBounds(payPeriod: string): { start: string; end: string; days: number } {
+  const match = toText(payPeriod).match(/^(\d{4})-(\d{2})$/);
+  if (!match) return { start: '', end: '', days: 30 };
+  const days = daysInMonth(Number(match[1]), Number(match[2]));
+  return {
+    start: `${match[1]}-${match[2]}-01`,
+    end: `${match[1]}-${match[2]}-${String(days).padStart(2, '0')}`,
+    days,
+  };
+}
+
+/** Inclusive day count between two YYYY-MM-DD values (0 when invalid). */
+export function countDaysInRange(start: string, end: string): number {
+  const from = toDateOnly(start);
+  const to = toDateOnly(end);
+  if (!from || !to || to < from) return 0;
+  const toEpochDay = (value: string): number => {
+    const [year, month, day] = value.split('-').map((part) => Number(part));
+    return Math.floor(Date.UTC(year, (month || 1) - 1, day || 1) / 86_400_000);
+  };
+  return toEpochDay(to) - toEpochDay(from) + 1;
+}
+
+/**
+ * Days a salary is spread over: the saved date range when it is complete,
+ * otherwise the calendar month of the pay period.
+ */
+export function payPeriodDays(periodStart: string, periodEnd: string, payPeriod: string): number {
+  const count = countDaysInRange(periodStart, periodEnd);
+  return count > 0 ? count : monthBounds(payPeriod).days;
+}
+
+/** basic salary / number of salary days (never divides by zero). */
+export function calcPerDaySalary(basicSalary: unknown, days: unknown): number {
+  const total = money(basicSalary);
+  const span = Math.round(Number(days) || 0);
+  if (total <= 0 || span <= 0) return 0;
+  return round2(total / span);
+}
+
+/** hours + minutes -> decimal hours ("1h 30m" = 1.5). */
+export function overtimeHoursDecimal(hours: unknown, minutes: unknown): number {
+  return round2(money(hours) + toInt(minutes, 0, 59) / 60);
+}
+
+/** decimal overtime hours x hourly rate. */
+export function calcOvertimeAmount(rate: unknown, hours: unknown, minutes: unknown): number {
+  const hourlyRate = money(rate);
+  if (hourlyRate <= 0) return 0;
+  return round2(hourlyRate * overtimeHoursDecimal(hours, minutes));
+}
+
+/** per-day salary x absent days. */
+export function calcAbsentDeduction(perDaySalary: unknown, absentDays: unknown): number {
+  const perDay = money(perDaySalary);
+  const days = money(absentDays);
+  if (perDay <= 0 || days <= 0) return 0;
+  return round2(perDay * days);
+}
+
+/** % of the previous salary -> increment amount. */
+export function incrementAmountFromPercent(previousSalary: unknown, percent: unknown): number {
+  const base = money(previousSalary);
+  const pct = money(percent);
+  if (base <= 0 || pct <= 0) return 0;
+  return round2((base * pct) / 100);
+}
+
+/** increment amount -> % of the previous salary. */
+export function incrementPercentFromAmount(previousSalary: unknown, amount: unknown): number {
+  const base = money(previousSalary);
+  const inc = money(amount);
+  if (base <= 0 || inc <= 0) return 0;
+  return round2((inc / base) * 100);
+}
+
+/**
+ * Trusted server-side normalisation of the Phase 9 calc inputs.
+ * perDaySalary is always recomputed from the basic salary and the number of
+ * salary days, so a crafted request cannot inflate or shrink a slip.
+ */
+export function normalizePayslipCalc(
+  input: any,
+  payPeriod: string,
+  options: { basicSalary?: number; approvedBy?: string } = {},
+): PayslipCalc {
+  const source = input && typeof input === 'object' ? input : {};
+  const bounds = monthBounds(payPeriod);
+  const start = toDateOnly(source.periodStart ?? source.period_start) || bounds.start;
+  let end = toDateOnly(source.periodEnd ?? source.period_end) || bounds.end;
+  if (start && end && end < start) end = start;
+  const days = payPeriodDays(start, end, payPeriod);
+  return {
+    periodStart: start,
+    periodEnd: end,
+    overtimeHours: money(source.overtimeHours ?? source.overtime_hours),
+    overtimeMinutes: toInt(source.overtimeMinutes ?? source.overtime_minutes, 0, 59),
+    overtimeRate: money(source.overtimeRate ?? source.overtime_rate),
+    perDaySalary: calcPerDaySalary(options.basicSalary, days),
+    absentDays: money(source.absentDays ?? source.absent_days),
+    advanceDate: toDateOnly(source.advanceDate ?? source.advance_date),
+    approvedBy: toText(options.approvedBy ?? source.approvedBy ?? source.approved_by),
+  };
+}
+
+/**
+ * Applies the auto-calculations on top of the typed amounts:
+ *   overtime        <- (hours + minutes) x hourly rate, when a rate is set
+ *   absentDeduction <- per-day salary x absent days, when days are logged
+ * The advance salary is simply carried through as a deduction.
+ */
+export function applyPayslipCalc(amounts: PayslipAmounts, calc: PayslipCalc): PayslipAmounts {
+  const overtime =
+    calc.overtimeRate > 0
+      ? calcOvertimeAmount(calc.overtimeRate, calc.overtimeHours, calc.overtimeMinutes)
+      : amounts.overtime;
+  const absentDeduction =
+    calc.absentDays > 0 ? calcAbsentDeduction(calc.perDaySalary, calc.absentDays) : amounts.absentDeduction;
+  return { ...amounts, overtime, absentDeduction };
+}
+
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** 1 -> "1st", 2 -> "2nd", 11 -> "11th", 22 -> "22nd". */
+export function ordinal(day: number): string {
+  const suffix =
+    day % 100 >= 11 && day % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][day % 10] || 'th';
+  return `${day}${suffix}`;
+}
+
+/** "2026-11-01" -> "1st November 2026". */
+export function formatDateLong(value: string): string {
+  const date = toDateOnly(value);
+  if (!date) return '';
+  const [year, month, day] = date.split('-').map((part) => Number(part));
+  const monthName = MONTH_NAMES[(month || 1) - 1];
+  if (!monthName) return date;
+  return `${ordinal(day)} ${monthName} ${year}`;
+}
+
+/** "2026-11-01" -> "1st Nov 2026" (print friendly). */
+export function formatDateShort(value: string): string {
+  const date = toDateOnly(value);
+  if (!date) return '';
+  const [year, month, day] = date.split('-').map((part) => Number(part));
+  const monthName = MONTHS_SHORT[(month || 1) - 1];
+  if (!monthName) return date;
+  return `${ordinal(day)} ${monthName} ${year}`;
+}
+
+/** "1st Nov 2026 - 30th Nov 2026" (or one side when the range is partial). */
+export function formatDateRange(start: string, end: string): string {
+  const from = formatDateShort(start);
+  const to = formatDateShort(end);
+  if (from && to) return `${from} - ${to}`;
+  return from || to || '';
+}
+
+/** "12h 30m" / "8h" / "" - used in the overtime row label. */
+export function formatOvertimeHours(hours: unknown, minutes: unknown): string {
+  const h = money(hours);
+  const m = toInt(minutes, 0, 59);
+  if (!h && !m) return '';
+  return [h ? `${h}h` : '', m ? `${m}m` : ''].filter(Boolean).join(' ');
 }

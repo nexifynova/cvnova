@@ -4,13 +4,16 @@ import { useEffect, useState } from 'react';
 import { Loader2, Mail, PencilLine, ShieldCheck, X } from 'lucide-react';
 import { authedFetch, supabase } from '@/lib/supabase';
 import { todayDateOnly, type CompanyEmployee } from '@/lib/company-employees';
+import { PAYSLIP_CURRENCIES } from '@/lib/payroll';
 
 /**
- * Phase 5 - edit a roster row from /company/employees.
+ * Phase 5 / 9 - edit a roster row from /company/employees.
  *
- * Only the company-owned fields are editable (name, contact, applied field and
- * joining date). The login email belongs to the employee's own CVNova account,
- * so it is shown read-only: /api/company/employees PATCH refuses to change it.
+ * Only the company-owned fields are editable (name, contact, applied field,
+ * joining date and the appointed basic salary). The login email belongs to the
+ * employee's own CVNova account, so it is shown read-only: /api/company/employees
+ * PATCH refuses to change it. Increments are added from the roster's increment
+ * button, which keeps "previous + increment = current" intact.
  */
 
 const inputClass =
@@ -30,6 +33,8 @@ export default function EmployeeEditModal({
     contact: '',
     appliedField: '',
     joinedOn: '',
+    basicSalary: '',
+    salaryCurrency: 'PKR',
   });
   const [fieldOptions, setFieldOptions] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
@@ -43,6 +48,8 @@ export default function EmployeeEditModal({
       contact: employee.contact,
       appliedField: employee.appliedField,
       joinedOn: employee.joinedOn || todayDateOnly(),
+      basicSalary: employee.basicSalary ? String(employee.basicSalary) : '',
+      salaryCurrency: employee.salaryCurrency || 'PKR',
     });
     setError('');
   }, [employee]);
@@ -93,12 +100,15 @@ export default function EmployeeEditModal({
           contact: form.contact,
           appliedField: form.appliedField,
           joinedOn: form.joinedOn,
+          basicSalary: Number(form.basicSalary) || 0,
+          salaryCurrency: form.salaryCurrency,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         if (data.error === 'employee_name_required') throw new Error('Enter the employee full name.');
         if (data.error === 'invalid_joining_date') throw new Error('Enter a valid joining date.');
+        if (data.error === 'invalid_basic_salary') throw new Error('Enter a valid basic salary.');
         if (data.error === 'employee_not_found') throw new Error('This employee is no longer on your roster.');
         if (data.error === 'company_account_disabled') {
           throw new Error('This company account has been disabled by the CVNova team.');
@@ -192,6 +202,43 @@ export default function EmployeeEditModal({
                 <option key={name} value={name} />
               ))}
             </datalist>
+          </div>
+
+          {/* Phase 9 - appointed basic salary: the base for per-day / absent / increments. */}
+          <div className="rounded-xl border border-gray-100 bg-gray-50 p-3">
+            <div className="grid gap-3 sm:grid-cols-[1.6fr_1fr]">
+              <div>
+                <label className="mb-1 block text-xs font-bold text-gray-600">Appointed at basic salary</label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={form.basicSalary}
+                  onChange={(event) =>
+                    setForm({ ...form, basicSalary: event.target.value.replace(/[^0-9.]/g, '') })
+                  }
+                  placeholder="e.g. 45000"
+                  className={inputClass}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-bold text-gray-600">Currency</label>
+                <select
+                  value={form.salaryCurrency}
+                  onChange={(event) => setForm({ ...form, salaryCurrency: event.target.value })}
+                  className={inputClass}
+                >
+                  {PAYSLIP_CURRENCIES.map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <p className="mt-1 text-[11px] text-gray-400">
+              Monthly basic salary without allowances. The payslip form fills it in automatically and the per-day /
+              absent deductions are calculated from it. Use the increment button for a raise.
+            </p>
           </div>
 
           {error ? (

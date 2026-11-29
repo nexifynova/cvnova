@@ -20,6 +20,7 @@ import {
   Receipt,
   Search,
   Trash2,
+  TrendingUp,
   Users,
   Wallet,
   X,
@@ -30,6 +31,7 @@ import AtsBadge from '@/components/AtsBadge';
 import CVTemplateRenderer from '@/components/cv/CVTemplateRenderer';
 import EmployeeCreateModal from '@/components/company/EmployeeCreateModal';
 import EmployeeEditModal from '@/components/company/EmployeeEditModal';
+import EmployeeIncrementModal from '@/components/company/EmployeeIncrementModal';
 import {
   EMPLOYEE_CREATE_LOCKED_MESSAGE,
   employeeFieldCounts,
@@ -37,6 +39,13 @@ import {
   type CompanyEmployee,
   type EmployeeFieldCount,
 } from '@/lib/company-employees';
+import {
+  formatDateShort,
+  formatSalary,
+  incrementsByEmployee,
+  money,
+  type EmployeeIncrement,
+} from '@/lib/payroll';
 
 /**
  * Phase 3 - /company/employees ("Our Employees CVs")
@@ -89,6 +98,9 @@ export default function CompanyEmployeesPage() {
   const [editing, setEditing] = useState<CompanyEmployee | null>(null);
   const [deletingId, setDeletingId] = useState('');
   const [flags, setFlags] = useState({ payroll: true, payslipSharing: true, employeeCv: true });
+  // Phase 9 - appointed basic salary + increment history for the roster column.
+  const [increments, setIncrements] = useState<EmployeeIncrement[]>([]);
+  const [incrementEmployee, setIncrementEmployee] = useState<CompanyEmployee | null>(null);
   const [cvView, setCvView] = useState<{ employee: CompanyEmployee; doc: EmployeeCvResponse | null; error: string } | null>(
     null,
   );
@@ -114,6 +126,17 @@ export default function CompanyEmployeesPage() {
         });
       }
       if (data.company?.name) setCompanyName(data.company.name);
+
+      // Phase 9 - the increment history drives the salary breakdown column.
+      try {
+        const incrementRes = await authedFetch('/api/company/increments');
+        if (incrementRes.ok) {
+          const incrementData = await incrementRes.json();
+          if (Array.isArray(incrementData.increments)) setIncrements(incrementData.increments);
+        }
+      } catch {
+        /* increments table not migrated yet - the salary column still renders */
+      }
       setError('');
     } catch (err: any) {
       setError(err.message || 'Could not load your employees');
@@ -246,6 +269,10 @@ export default function CompanyEmployeesPage() {
 
   const fieldCount = useMemo(() => employeeFieldCounts(employees).length || fields.length, [employees, fields.length]);
 
+  // Phase 9 - newest increment per employee, for "previous + increment = current".
+  const incrementMap = useMemo(() => incrementsByEmployee(increments), [increments]);
+  const latestIncrementFor = (employeeId: string) => incrementMap.get(employeeId)?.[0] || null;
+
   // Current month is resolved after mount: Next 16 blocks `new Date()` while
   // prerendering a client component.
   const [currentMonth, setCurrentMonth] = useState('');
@@ -288,6 +315,11 @@ export default function CompanyEmployeesPage() {
                 Payroll
               </Link>
             )}
+            {flags.payroll && (
+              <Link href="/company/expenses" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
+                Expenses
+              </Link>
+            )}
             <Link href="/company/billing" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
               Billing
             </Link>
@@ -316,6 +348,14 @@ export default function CompanyEmployeesPage() {
                 className="flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-gray-700 transition hover:bg-gray-50"
               >
                 <Wallet size={14} /> Payroll
+              </Link>
+            ) : null}
+            {flags.payroll ? (
+              <Link
+                href="/company/expenses"
+                className="flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-gray-700 transition hover:bg-gray-50"
+              >
+                <Receipt size={14} /> Expenses
               </Link>
             ) : null}
             <Link
@@ -427,7 +467,7 @@ export default function CompanyEmployeesPage() {
 
         <div className="overflow-hidden rounded-2xl border border-gray-100 bg-white shadow-sm">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px] text-left text-sm">
+            <table className="w-full min-w-[980px] text-left text-sm">
               <thead className="bg-gray-50 text-[11px] uppercase tracking-wide text-gray-500">
                 <tr>
                   <th className="px-4 py-3 font-bold">Emp ID</th>
@@ -435,19 +475,20 @@ export default function CompanyEmployeesPage() {
                   <th className="px-4 py-3 font-bold">Name</th>
                   <th className="px-4 py-3 font-bold">Contact</th>
                   <th className="px-4 py-3 font-bold">Applied field</th>
+                  <th className="px-4 py-3 font-bold">Appointed salary</th>
                   <th className="px-4 py-3 text-right font-bold">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
                 {loading && visible.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="p-10 text-center">
+                    <td colSpan={7} className="p-10 text-center">
                       <Loader2 className="mx-auto animate-spin text-blue-500" size={24} />
                     </td>
                   </tr>
                 ) : visible.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="p-10 text-center">
+                    <td colSpan={7} className="p-10 text-center">
                       <FileText className="mx-auto mb-2 text-gray-300" size={26} />
                       <p className="text-sm font-bold text-gray-700">
                         {employees.length === 0 ? 'No employees yet' : 'No employees match this filter'}
@@ -493,6 +534,31 @@ export default function CompanyEmployeesPage() {
                           </p>
                         ) : null}
                       </td>
+                      <td className="px-4 py-3 text-xs">
+                        {(() => {
+                          const latest = latestIncrementFor(employee.id);
+                          const currency = employee.salaryCurrency || 'PKR';
+                          const basic = money(employee.basicSalary);
+                          return (
+                            <>
+                              <p className="font-bold tabular-nums text-gray-900">
+                                {basic > 0 ? formatSalary(basic, currency) : <span className="text-gray-400">Not set</span>}
+                              </p>
+                              {latest ? (
+                                <p className="mt-0.5 text-[10px] text-gray-500">
+                                  {formatSalary(latest.previousSalary, currency)} + {formatSalary(latest.incrementAmount, currency)} ={' '}
+                                  <b className="text-emerald-700">current</b>
+                                  <span className="block text-gray-400">
+                                    {latest.incrementPercent.toFixed(2)}% from {formatDateShort(latest.effectiveDate)}
+                                  </span>
+                                </p>
+                              ) : (
+                                <p className="mt-0.5 text-[10px] text-gray-400">No increment yet</p>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center justify-end gap-1.5">
                           <button
@@ -507,6 +573,18 @@ export default function CompanyEmployeesPage() {
                             className="rounded-lg border border-gray-200 bg-white p-1.5 text-gray-600 transition hover:border-emerald-200 hover:bg-emerald-50 hover:text-emerald-700 disabled:opacity-40"
                           >
                             <Eye size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFlash('');
+                              setError('');
+                              setIncrementEmployee(employee);
+                            }}
+                            title={`Add a salary increment for ${employee.fullName}`}
+                            className="rounded-lg border border-gray-200 bg-white p-1.5 text-gray-600 transition hover:border-emerald-200 hover:bg-emerald-50 hover:text-emerald-700"
+                          >
+                            <TrendingUp size={13} />
                           </button>
                           <button
                             type="button"
@@ -622,6 +700,33 @@ export default function CompanyEmployeesPage() {
           setEditing(null);
           setEmployees((current) => current.map((item) => (item.id === employee.id ? employee : item)));
           setFlash(`${employee.fullName} (${employee.empId}) was updated.`);
+          void load();
+        }}
+      />
+
+      {/* Phase 9 - incremental salary with "previous + increment = current". */}
+      <EmployeeIncrementModal
+        employee={incrementEmployee}
+        increments={increments}
+        onClose={() => setIncrementEmployee(null)}
+        onSaved={(employee, increment) => {
+          setIncrementEmployee(null);
+          setIncrements((current) => [increment, ...current.filter((row) => row.id !== increment.id)]);
+          setEmployees((current) => current.map((item) => (item.id === employee.id ? employee : item)));
+          setFlash(
+            `${employee.fullName}'s salary is now ${formatSalary(employee.basicSalary, employee.salaryCurrency)} ` +
+              `(${increment.incrementPercent.toFixed(2)}% increment from ${formatDateShort(increment.effectiveDate)}).`,
+          );
+          void load();
+        }}
+        onDeleted={(id, employee) => {
+          setIncrements((current) => current.filter((row) => row.id !== id));
+          if (employee) {
+            setEmployees((current) => current.map((item) => (item.id === employee.id ? employee : item)));
+            setFlash(`${employee.fullName}'s basic salary was restored to ${formatSalary(employee.basicSalary, employee.salaryCurrency)}.`);
+          } else {
+            setFlash('Increment deleted.');
+          }
           void load();
         }}
       />

@@ -5,15 +5,19 @@ import {
   type CompanyEmployee,
 } from '@/lib/company-employees';
 import {
+  formatDateRange,
+  formatDateShort,
   formatMoney,
+  formatOvertimeHours,
   formatPayPeriod,
   type CompanyPayslip,
   type PayslipAmounts,
+  type PayslipCalc,
   type PayslipTotals,
 } from '@/lib/payroll';
 
 /**
- * Phase 8 - the printable salary slip.
+ * Phase 8 / 9 - the printable salary slip.
  *
  * Shared by /company/payroll (recruiter prints / shares) and /dashboard
  * ("My Payslips"). `printPayslip()` flags <body> with `payslip-printing`; the
@@ -33,6 +37,8 @@ export type PayslipSheetData = {
   currency: string;
   amounts: PayslipAmounts;
   totals: PayslipTotals;
+  /** Phase 9 - date range, OT breakdown, absent days, advance + approver. */
+  calc?: PayslipCalc;
   notes?: string;
   isShared?: boolean;
 };
@@ -67,6 +73,7 @@ export function payslipFromCompanySlip(slip: CompanyPayslip, companyName: string
       totalDeductions: slip.totalDeductions,
       netSalary: slip.netSalary,
     },
+    calc: slip.calc,
     notes: slip.notes,
     isShared: slip.isShared,
   };
@@ -81,6 +88,7 @@ export function payslipDraft(
   amounts: PayslipAmounts,
   totals: PayslipTotals,
   notes = '',
+  extra: { calc?: PayslipCalc; isShared?: boolean } = {},
 ): PayslipSheetData {
   return {
     companyName,
@@ -93,7 +101,9 @@ export function payslipDraft(
     currency,
     amounts,
     totals,
+    calc: extra.calc,
     notes,
+    isShared: extra.isShared,
   };
 }
 
@@ -113,6 +123,14 @@ const Cell = ({ label, value }: { label: string; value: string }) => (
 
 export default function PayslipSheet({ data }: { data: PayslipSheetData }) {
   const currency = data.currency || 'PKR';
+  const calc = data.calc;
+  const rangeText = calc?.periodStart || calc?.periodEnd
+    ? formatDateRange(calc?.periodStart || '', calc?.periodEnd || '')
+    : '';
+  const overtimeDetail = calc ? formatOvertimeHours(calc.overtimeHours, calc.overtimeMinutes) : '';
+  const overtimeRate = Number(calc?.overtimeRate) || 0;
+  const absentDays = Number(calc?.absentDays) || 0;
+  const perDaySalary = Number(calc?.perDaySalary) || 0;
   const earned = [
     { label: 'Basic salary', value: data.amounts.basicSalary },
     { label: 'House rent allowance', value: data.amounts.houseRentAllowance },
@@ -120,11 +138,29 @@ export default function PayslipSheet({ data }: { data: PayslipSheetData }) {
     { label: 'Transport allowance', value: data.amounts.transportAllowance },
     { label: 'Other allowance', value: data.amounts.otherAllowance },
     { label: 'Bonus', value: data.amounts.bonus },
-    { label: 'Overtime', value: data.amounts.overtime },
+    {
+      label:
+        overtimeDetail || overtimeRate > 0
+          ? `Overtime${overtimeDetail ? ` (${overtimeDetail})` : ''}${overtimeRate > 0 ? ` @ ${formatMoney(overtimeRate)}/hr` : ''}`
+          : 'Overtime',
+      value: data.amounts.overtime,
+    },
   ];
   const deducted = [
     { label: 'EOBI / social security', value: data.amounts.eobi },
-    { label: 'Absent deduction', value: data.amounts.absentDeduction },
+    {
+      label:
+        absentDays > 0
+          ? `Absent deduction (${absentDays} day${absentDays === 1 ? '' : 's'}${perDaySalary > 0 ? ` @ ${formatMoney(perDaySalary)}/day` : ''})`
+          : 'Absent deduction',
+      value: data.amounts.absentDeduction,
+    },
+    {
+      label: calc?.advanceDate
+        ? `Advance salary (paid ${formatDateShort(calc.advanceDate)})`
+        : 'Advance salary',
+      value: data.amounts.advanceSalary,
+    },
     { label: 'Other deduction', value: data.amounts.otherDeduction },
   ];
 
@@ -143,7 +179,9 @@ export default function PayslipSheet({ data }: { data: PayslipSheetData }) {
         </div>
         <div className="text-right">
           <p className="text-sm font-extrabold text-gray-900">{formatPayPeriod(data.payPeriod)}</p>
-          <p className="mt-0.5 text-[11px] text-gray-500">Pay period {data.payPeriod || '—'}</p>
+          <p className="mt-0.5 text-[11px] text-gray-500">
+            {rangeText ? `Salary from ${formatDateShort(calc?.periodStart || '')} to ${formatDateShort(calc?.periodEnd || '')}` : `Pay period ${data.payPeriod || '—'}`}
+          </p>
           {data.isShared ? (
             <p className="mt-1 inline-block rounded-full border border-emerald-300 px-2 py-0.5 text-[9px] font-bold text-emerald-700">
               SHARED WITH EMPLOYEE
@@ -202,9 +240,20 @@ export default function PayslipSheet({ data }: { data: PayslipSheetData }) {
         </div>
       ) : null}
 
-      <div className="mt-6 flex flex-wrap items-end justify-between gap-4 border-t border-gray-200 pt-3 text-[10px] text-gray-400">
-        <span>Computer-generated salary slip — no signature required.</span>
-        <span className="font-semibold text-gray-500">CVNova Payroll</span>
+      <div className="mt-8 flex flex-wrap items-end justify-between gap-6 border-t border-gray-200 pt-4">
+        <div>
+          <div className="h-10 w-48 border-b border-gray-400" />
+          <p className="mt-1 text-[9px] font-bold uppercase tracking-wider text-gray-500">
+            Signature and stamp by authorized person / entity
+          </p>
+          {calc?.approvedBy ? (
+            <p className="mt-0.5 text-[11px] font-semibold text-gray-800">Approved by: {calc.approvedBy}</p>
+          ) : null}
+        </div>
+        <div className="text-right text-[10px] text-gray-400">
+          <p>Computer-generated salary slip.</p>
+          <p className="font-semibold text-gray-500">CVNova Payroll</p>
+        </div>
       </div>
     </div>
   );
