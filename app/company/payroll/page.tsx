@@ -8,6 +8,7 @@ import {
   BadgeCheck,
   Building2,
   CalendarDays,
+  Clock,
   FileText,
   Loader2,
   LogOut,
@@ -31,6 +32,7 @@ import {
   PAYSLIP_CURRENCIES,
   applyPayslipCalc,
   calcAbsentDeduction,
+  calcOvertimeAmount,
   calcPerDaySalary,
   computePayslipTotals,
   currentPayPeriod,
@@ -50,12 +52,17 @@ import {
  * Phase 8 / 9 - /company/payroll
  *
  * The recruiter's payroll desk: pick an employee from the compliance roster,
- * choose the pay month and the salary date range, and type every salary part -
- * basic, allowances, overtime, bonus and deductions. Overtime is a plain
- * earning (never auto-invented); only the absent-day deduction is derived from
- * the per-day salary. The slip is generated live on the right. Save keeps it
- * internal, "Save & share" publishes it to the employee's own dashboard ("My
- * Payslips"), and Print sends the sheet alone to the printer via
+ * choose the pay month and the salary date range, log overtime (per-hour amount,
+ * hours and minutes), absent days and an advance salary, then type the remaining
+ * salary parts - the slip is generated live on the right. Overtime and the
+ * absent deduction are the only derived figures:
+ *
+ *   overtime        = (per hour / 60) x (hours x 60 + minutes)
+ *   absentDeduction = (basic / salary days) x absent days
+ *
+ * Both need an input first, so an untouched slip never shows a made-up amount.
+ * Save keeps it internal, "Save & share" publishes it to the employee's own
+ * dashboard ("My Payslips"), and Print sends the sheet alone to the printer via
  * `printPayslip()`.
  *
  * The salary approver is a single company-level setting printed above the
@@ -70,6 +77,9 @@ type AmountForm = Record<keyof PayslipAmounts, string>;
 type CalcForm = {
   periodStart: string;
   periodEnd: string;
+  overtimeRate: string;
+  overtimeHours: string;
+  overtimeMinutes: string;
   absentDays: string;
   advanceDate: string;
 };
@@ -112,6 +122,9 @@ const moneyText = (value: number): string => (value ? String(value) : '');
 const blankCalcForm = (periodStart = '', periodEnd = ''): CalcForm => ({
   periodStart,
   periodEnd,
+  overtimeRate: '',
+  overtimeHours: '',
+  overtimeMinutes: '',
   absentDays: '',
   advanceDate: '',
 });
@@ -120,6 +133,9 @@ const calcFormFromCalc = (calc?: PayslipCalc, payPeriod = ''): CalcForm => {
   const bounds = monthBounds(payPeriod);
   const form = blankCalcForm(calc?.periodStart || bounds.start, calc?.periodEnd || bounds.end);
   const numberText = (value?: number) => (value && value > 0 ? String(value) : '');
+  form.overtimeRate = numberText(calc?.overtimeRate);
+  form.overtimeHours = numberText(calc?.overtimeHours);
+  form.overtimeMinutes = numberText(calc?.overtimeMinutes);
   form.absentDays = numberText(calc?.absentDays);
   form.advanceDate = calc?.advanceDate || '';
   return form;
@@ -283,25 +299,37 @@ export default function CompanyPayrollPage() {
     [calcForm.periodStart, calcForm.periodEnd, payPeriod],
   );
 
+  /**
+   * Overtime - the per-hour amount is split into one minute and multiplied by
+   * the time logged: (per hour / 60) x (hours x 60 + minutes). A blank per-hour
+   * amount keeps the Overtime earning typed by hand and never invents a value.
+   */
+  const overtimeRate = money(calcForm.overtimeRate);
+  const overtimeHours = money(calcForm.overtimeHours);
+  const overtimeMinutes = Math.min(59, Math.max(0, Math.round(Number(calcForm.overtimeMinutes) || 0)));
+  const overtimeIsAuto = overtimeRate > 0;
+  const overtimePreview = useMemo(
+    () => calcOvertimeAmount(overtimeRate, overtimeHours, overtimeMinutes),
+    [overtimeRate, overtimeHours, overtimeMinutes],
+  );
+
   /** Phase 9 - everything the server will recompute, derived live for preview. */
   const calc = useMemo<PayslipCalc>(() => {
     const perDaySalary = calcPerDaySalary(baseAmounts.basicSalary, salaryDays);
     return {
       periodStart: calcForm.periodStart,
       periodEnd: calcForm.periodEnd,
-      // Overtime is typed by hand now; these stay 0 so old rate/hour values can
-      // never be re-applied to a new slip.
-      overtimeHours: 0,
-      overtimeMinutes: 0,
-      overtimeRate: 0,
+      overtimeRate,
+      overtimeHours,
+      overtimeMinutes,
       perDaySalary,
       absentDays: money(calcForm.absentDays),
       advanceDate: calcForm.advanceDate,
       approvedBy: approverName,
     };
-  }, [calcForm, baseAmounts.basicSalary, salaryDays, approverName]);
+  }, [calcForm, baseAmounts.basicSalary, salaryDays, approverName, overtimeRate, overtimeHours, overtimeMinutes]);
 
-  // Only the absent-day deduction is derived; overtime is a typed earning.
+  // Absent deduction and overtime are derived; every other earning is typed.
   const amounts = useMemo(() => applyPayslipCalc(baseAmounts, calc), [baseAmounts, calc]);
 
   const totals = useMemo(() => computePayslipTotals(amounts), [amounts]);
@@ -818,8 +846,91 @@ export default function CompanyPayrollPage() {
                       </span>
                     ) : null}
                   </span>
-                  <span className="text-gray-400">Overtime is not calculated for you - type it under Earnings.</span>
+                  <span className="text-gray-400">
+                    Overtime: type the per-hour amount below and it is worked out for you.
+                  </span>
                 </div>
+              </div>
+
+              {/* Overtime - per hour amount, hours and minutes. */}
+              <div className="mt-3 rounded-xl border border-amber-100 bg-amber-50/40 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Clock size={14} className="text-amber-600" />
+                    <p className="text-[10px] font-extrabold uppercase tracking-wider text-gray-600">
+                      Overtime · per hour · hours · minutes
+                    </p>
+                  </div>
+                  <p className="text-[10px] font-semibold text-gray-600">
+                    {overtimeIsAuto
+                      ? `${formatSalary(overtimeRate, currency)} ÷ 60 × ${Math.round(
+                          overtimeHours * 60 + overtimeMinutes,
+                        )} min = ${formatSalary(overtimePreview, currency)}`
+                      : 'Type a per-hour amount to work the overtime out automatically'}
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                      Overtime per hour
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={calcForm.overtimeRate}
+                      onChange={(event) =>
+                        setCalcForm((current) => ({
+                          ...current,
+                          overtimeRate: event.target.value.replace(/[^0-9.]/g, ''),
+                        }))
+                      }
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                      Overtime hours
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={calcForm.overtimeHours}
+                      onChange={(event) =>
+                        setCalcForm((current) => ({
+                          ...current,
+                          overtimeHours: event.target.value.replace(/[^0-9.]/g, ''),
+                        }))
+                      }
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-gray-500">
+                      Overtime minutes
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={calcForm.overtimeMinutes}
+                      onChange={(event) => {
+                        const digits = event.target.value.replace(/[^0-9]/g, '');
+                        setCalcForm((current) => ({
+                          ...current,
+                          overtimeMinutes: digits ? String(Math.min(59, Number(digits))) : '',
+                        }));
+                      }}
+                      placeholder="0"
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-amber-500"
+                    />
+                  </label>
+                </div>
+                <p className="mt-2 text-[10px] font-medium leading-relaxed text-gray-500">
+                  Amount = per hour ÷ 60 × total minutes (hours × 60 + minutes). Example: {formatSalary(500, currency)} per
+                  hour with 1 h 30 m = {formatSalary(750, currency)}. Leave the per-hour amount empty to type the overtime
+                  amount by hand under Earnings.
+                </p>
               </div>
 
               <div className="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2">
@@ -828,19 +939,40 @@ export default function CompanyPayrollPage() {
                     Earnings
                   </p>
                   <div className="space-y-1.5">
-                    {EARNINGS.map((field) => (
-                      <div key={field.key} className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-gray-600">{field.label}</span>
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          value={form[field.key]}
-                          onChange={(event) => setAmount(field.key, event.target.value)}
-                          placeholder="0"
-                          className="w-28 rounded-lg border border-gray-200 px-2 py-1.5 text-right text-sm tabular-nums outline-none focus:ring-2 focus:ring-blue-500"
-                        />
-                      </div>
-                    ))}
+                    {EARNINGS.map((field) => {
+                      // A typed per-hour overtime amount owns the Overtime earning.
+                      const autoOvertime = field.key === 'overtime' && overtimeIsAuto;
+                      return (
+                        <div key={field.key} className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-gray-600">
+                            {field.label}
+                            {autoOvertime ? (
+                              <span className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[9px] font-bold uppercase text-amber-700">
+                                auto
+                              </span>
+                            ) : null}
+                          </span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={autoOvertime ? moneyText(amounts.overtime) : form[field.key]}
+                            onChange={(event) => setAmount(field.key, event.target.value)}
+                            placeholder="0"
+                            readOnly={autoOvertime}
+                            title={
+                              autoOvertime
+                                ? 'Worked out from the overtime per-hour amount, hours and minutes'
+                                : undefined
+                            }
+                            className={`w-28 rounded-lg border px-2 py-1.5 text-right text-sm tabular-nums outline-none focus:ring-2 ${
+                              autoOvertime
+                                ? 'border-amber-200 bg-amber-50 font-semibold text-amber-800 focus:ring-amber-500'
+                                : 'border-gray-200 focus:ring-blue-500'
+                            }`}
+                          />
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
                 <div>

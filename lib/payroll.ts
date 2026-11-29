@@ -496,11 +496,23 @@ export function overtimeHoursDecimal(hours: unknown, minutes: unknown): number {
   return round2(money(hours) + toInt(minutes, 0, 59) / 60);
 }
 
-/** decimal overtime hours x hourly rate. */
+/**
+ * Overtime pay for a per-hour amount:
+ *
+ *   amount = (per hour / 60) x (hours x 60 + minutes)
+ *
+ * The hourly amount is split into one minute and multiplied by the minutes
+ * logged, so the result is exact for any mix of hours and minutes:
+ *   500/hour with 1h 30m -> 500 / 60 x 90 = 750.00
+ *   500/hour with 45m    -> 500 / 60 x 45 = 375.00
+ *
+ * Returns 0 when no per-hour amount is typed, so overtime is never invented.
+ */
 export function calcOvertimeAmount(rate: unknown, hours: unknown, minutes: unknown): number {
-  const hourlyRate = money(rate);
-  if (hourlyRate <= 0) return 0;
-  return round2(hourlyRate * overtimeHoursDecimal(hours, minutes));
+  const perHour = money(rate);
+  const totalMinutes = money(hours) * 60 + toInt(minutes, 0, 59);
+  if (perHour <= 0 || totalMinutes <= 0) return 0;
+  return round2((perHour / 60) * totalMinutes);
 }
 
 /** per-day salary x absent days. */
@@ -558,18 +570,24 @@ export function normalizePayslipCalc(
 
 /**
  * Applies the derived calculation on top of the typed amounts:
- *   absentDeduction <- per-day salary x absent days, when days are logged
  *
- * Overtime is NOT derived any more: it is a plain earning the company types by
- * hand (like bonus or any allowance) and is carried through exactly as saved.
- * Older slips may still carry `overtimeRate` / `overtimeHours`; those values are
- * kept only as history and never overwrite the overtime amount again.
+ *   absentDeduction <- per-day salary x absent days, when days are logged
+ *   overtime        <- (per hour / 60) x (hours x 60 + minutes), when a per-hour
+ *                      amount is typed
+ *
+ * A slip without a per-hour amount keeps its typed overtime untouched, so a
+ * lump-sum overtime entry still works. Nothing is ever derived without an input,
+ * which is why an untouched slip shows an overtime of 0 (never a made-up 750).
  * The advance salary is simply carried through as a deduction.
  */
 export function applyPayslipCalc(amounts: PayslipAmounts, calc: PayslipCalc): PayslipAmounts {
   const absentDeduction =
     calc.absentDays > 0 ? calcAbsentDeduction(calc.perDaySalary, calc.absentDays) : amounts.absentDeduction;
-  return { ...amounts, absentDeduction };
+  const overtime =
+    calc.overtimeRate > 0
+      ? calcOvertimeAmount(calc.overtimeRate, calc.overtimeHours, calc.overtimeMinutes)
+      : amounts.overtime;
+  return { ...amounts, absentDeduction, overtime };
 }
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
