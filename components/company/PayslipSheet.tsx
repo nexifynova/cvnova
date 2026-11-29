@@ -8,7 +8,6 @@ import {
   formatDateRange,
   formatDateShort,
   formatMoney,
-  formatOvertimeHours,
   formatPayPeriod,
   type CompanyPayslip,
   type PayslipAmounts,
@@ -127,8 +126,7 @@ export default function PayslipSheet({ data }: { data: PayslipSheetData }) {
   const rangeText = calc?.periodStart || calc?.periodEnd
     ? formatDateRange(calc?.periodStart || '', calc?.periodEnd || '')
     : '';
-  const overtimeDetail = calc ? formatOvertimeHours(calc.overtimeHours, calc.overtimeMinutes) : '';
-  const overtimeRate = Number(calc?.overtimeRate) || 0;
+  // Overtime is a plain earning typed by the company - no hours/rate breakdown.
   const absentDays = Number(calc?.absentDays) || 0;
   const perDaySalary = Number(calc?.perDaySalary) || 0;
   const earned = [
@@ -138,13 +136,7 @@ export default function PayslipSheet({ data }: { data: PayslipSheetData }) {
     { label: 'Transport allowance', value: data.amounts.transportAllowance },
     { label: 'Other allowance', value: data.amounts.otherAllowance },
     { label: 'Bonus', value: data.amounts.bonus },
-    {
-      label:
-        overtimeDetail || overtimeRate > 0
-          ? `Overtime${overtimeDetail ? ` (${overtimeDetail})` : ''}${overtimeRate > 0 ? ` @ ${formatMoney(overtimeRate)}/hr` : ''}`
-          : 'Overtime',
-      value: data.amounts.overtime,
-    },
+    { label: 'Overtime', value: data.amounts.overtime },
   ];
   const deducted = [
     { label: 'EOBI / social security', value: data.amounts.eobi },

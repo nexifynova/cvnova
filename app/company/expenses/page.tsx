@@ -9,12 +9,15 @@ import {
   Building2,
   CalendarDays,
   FileText,
+  History,
   Loader2,
   LogOut,
+  Minus,
   Plus,
   Printer,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Users,
   Wallet,
@@ -23,11 +26,13 @@ import { authedFetch, supabase } from '@/lib/supabase';
 import {
   currentPayPeriod,
   formatDateRange,
+  formatDateShort,
   formatMoney,
   formatPayPeriod,
   formatSalary,
   money,
   type CompanyOverhead,
+  type CompanyOverheadAdjustment,
   type CompanyPayslip,
 } from '@/lib/payroll';
 
@@ -51,6 +56,16 @@ const currencyTotals = (rows: { currency: string; amount: number }[]) => {
   return Array.from(grouped.entries()).map(([currency, amount]) => ({ currency, amount }));
 };
 
+/** One line of the overhead audit trail (print friendly). */
+const adjustmentLine = (event: CompanyOverheadAdjustment, currency: string): string => {
+  const note = event.notes ? ` - ${event.notes}` : '';
+  if (event.action === 'create') return `Added at ${formatSalary(event.amountAfter, currency)}${note}`;
+  if (event.action === 'delete') return `Deleted - ${formatSalary(event.amountBefore, currency)} removed${note}`;
+  if (event.action === 'restore') return `Restored at ${formatSalary(event.amountAfter, currency)}${note}`;
+  const sign = event.delta >= 0 ? '+' : '-';
+  return `${sign}${formatSalary(Math.abs(event.delta), currency)} - now ${formatSalary(event.amountAfter, currency)}${note}`;
+};
+
 export default function CompanyExpensesPage() {
   const router = useRouter();
   const [checking, setChecking] = useState(true);
@@ -66,7 +81,14 @@ export default function CompanyExpensesPage() {
   const [amount, setAmount] = useState('');
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
-  const [deletingId, setDeletingId] = useState('');
+  const [busyId, setBusyId] = useState('');
+
+  // Phase 10 - +/- correction with an audit note, plus soft delete / restore.
+  const [adjustingId, setAdjustingId] = useState('');
+  const [adjustSign, setAdjustSign] = useState<1 | -1>(1);
+  const [adjustValue, setAdjustValue] = useState('');
+  const [adjustNote, setAdjustNote] = useState('');
+  const [adjusting, setAdjusting] = useState(false);
 
   const loadPayslips = useCallback(async () => {
     const res = await authedFetch('/api/company/payslips');
@@ -162,15 +184,18 @@ export default function CompanyExpensesPage() {
 
   const displayCurrency = monthSlips[0]?.currency || 'PKR';
 
+  /** Deleted overheads stay listed for the audit trail but never count. */
+  const activeOverheads = useMemo(() => overheads.filter((row) => !row.isDeleted), [overheads]);
+
   // Overheads carry no currency of their own: they follow the month's payroll.
   const overheadByCurrency = useMemo(
-    () => currencyTotals(overheads.map((row) => ({ currency: displayCurrency, amount: row.amount }))),
-    [overheads, displayCurrency],
+    () => currencyTotals(activeOverheads.map((row) => ({ currency: displayCurrency, amount: row.amount }))),
+    [activeOverheads, displayCurrency],
   );
 
   const overheadTotal = useMemo(
-    () => Math.round(overheads.reduce((sum, row) => sum + money(row.amount), 0) * 100) / 100,
-    [overheads],
+    () => Math.round(activeOverheads.reduce((sum, row) => sum + money(row.amount), 0) * 100) / 100,
+    [activeOverheads],
   );
 
   const salaryTotal = useMemo(
@@ -215,22 +240,121 @@ export default function CompanyExpensesPage() {
     }
   };
 
+  /** Swaps one overhead in place - the API returns the fresh audit trail. */
+  const replaceOverhead = (row: CompanyOverhead) =>
+    setOverheads((current) => current.map((item) => (item.id === row.id ? row : item)));
+
+  const openAdjust = (row: CompanyOverhead, sign: 1 | -1) => {
+    setAdjustingId(row.id);
+    setAdjustSign(sign);
+    setAdjustValue('');
+    setAdjustNote('');
+    setError('');
+    setFlash('');
+  };
+
+  const closeAdjust = () => {
+    setAdjustingId('');
+    setAdjustValue('');
+    setAdjustNote('');
+  };
+
+  /**
+   * Phase 10 - "+ / -" correction. The API stores the signed delta together
+   * with the amount before/after, so the report always shows how the figure
+   * was reached instead of silently overwriting it.
+   */
+  const applyAdjustment = async (row: CompanyOverhead) => {
+    if (adjusting) return;
+    const value = money(adjustValue);
+    if (value <= 0) {
+      setError('Enter how much to add or subtract.');
+      return;
+    }
+    const delta = adjustSign === 1 ? value : -value;
+    if (Math.round((row.amount + delta) * 100) / 100 < 0) {
+      setError(`You cannot subtract more than the current ${formatSalary(row.amount, displayCurrency)}.`);
+      return;
+    }
+
+    setAdjusting(true);
+    setError('');
+    setFlash('');
+    try {
+      const res = await authedFetch('/api/company/overheads', {
+        method: 'PATCH',
+        body: JSON.stringify({ id: row.id, delta, adjustNote: adjustNote.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (data.error === 'overhead_adjustment_too_large') {
+          throw new Error(`You cannot subtract more than the current ${formatSalary(row.amount, displayCurrency)}.`);
+        }
+        throw new Error(data.error || 'Could not change the overhead amount');
+      }
+      const saved = data.overhead as CompanyOverhead;
+      replaceOverhead(saved);
+      closeAdjust();
+      setFlash(
+        `${saved.label}: ${delta > 0 ? 'added' : 'subtracted'} ${formatSalary(value, displayCurrency)}. ` +
+          `New amount ${formatSalary(saved.amount, displayCurrency)}.`,
+      );
+    } catch (err: any) {
+      setError(err?.message || 'Could not change the overhead amount');
+    } finally {
+      setAdjusting(false);
+    }
+  };
+
   const removeOverhead = async (row: CompanyOverhead) => {
-    const confirmed = window.confirm(`Delete "${row.label}" (${formatSalary(row.amount, displayCurrency)})?`);
+    const confirmed = window.confirm(
+      `Delete "${row.label}" (${formatSalary(row.amount, displayCurrency)})?\n\n` +
+        'The entry stays in this report as deleted (PKR 0.00) so the audit trail is kept.',
+    );
     if (!confirmed) return;
-    setDeletingId(row.id);
+    setBusyId(row.id);
     setError('');
     setFlash('');
     try {
       const res = await authedFetch(`/api/company/overheads?id=${encodeURIComponent(row.id)}`, { method: 'DELETE' });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not delete the overhead');
-      setOverheads((current) => current.filter((item) => item.id !== row.id));
-      setFlash(`${row.label} was deleted.`);
+      if (!res.ok) {
+        throw new Error(
+          data.error === 'overhead_not_found'
+            ? 'This overhead was already deleted.'
+            : data.error || 'Could not delete the overhead',
+        );
+      }
+      const saved = data.overhead as CompanyOverhead | undefined;
+      if (saved) replaceOverhead(saved);
+      setFlash(`${row.label} was deleted. It stays listed as PKR 0.00 with the audit trail.`);
+      closeAdjust();
     } catch (err: any) {
       setError(err?.message || 'Could not delete the overhead');
     } finally {
-      setDeletingId('');
+      setBusyId('');
+    }
+  };
+
+  /** Brings a deleted overhead back with the amount it had before. */
+  const restoreOverhead = async (row: CompanyOverhead) => {
+    setBusyId(row.id);
+    setError('');
+    setFlash('');
+    try {
+      const res = await authedFetch('/api/company/overheads', {
+        method: 'PATCH',
+        body: JSON.stringify({ id: row.id, restore: true, adjustNote: 'Restored after deletion' }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not restore the overhead');
+      const saved = data.overhead as CompanyOverhead;
+      replaceOverhead(saved);
+      setFlash(`${saved.label} was restored at ${formatSalary(saved.amount, displayCurrency)}.`);
+    } catch (err: any) {
+      setError(err?.message || 'Could not restore the overhead');
+    } finally {
+      setBusyId('');
     }
   };
 
@@ -362,7 +486,7 @@ export default function CompanyExpensesPage() {
               {formatSalary(overheadTotal, displayCurrency)}
             </p>
             <p className="mt-0.5 text-[11px] text-gray-500">
-              {overheads.length} item{overheads.length === 1 ? '' : 's'} this month
+              {activeOverheads.length} item{activeOverheads.length === 1 ? '' : 's'} this month
             </p>
           </div>
           <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 shadow-sm">
@@ -470,7 +594,9 @@ export default function CompanyExpensesPage() {
               <Receipt className="text-blue-600" size={18} />
               <h2 className="text-base font-bold text-gray-900">Other overheads · {formatPayPeriod(period)}</h2>
             </div>
-            <p className="text-[11px] text-gray-500">Electricity, rent, internet, courier, ...</p>
+            <p className="text-[11px] text-gray-500">
+              Electricity, rent, internet, courier, ... · edit any row with <b>+</b> / <b>-</b>
+            </p>
           </div>
 
           <form
@@ -517,32 +643,165 @@ export default function CompanyExpensesPage() {
             </div>
           ) : (
             <ul className="divide-y divide-gray-100">
-              {overheads.map((row) => (
-                <li key={row.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                  <div className="min-w-0">
-                    <p className="text-sm font-bold text-gray-900">{row.label}</p>
-                    {row.notes ? <p className="text-[11px] text-gray-500">{row.notes}</p> : null}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-extrabold tabular-nums text-gray-900">
-                      {formatSalary(row.amount, displayCurrency)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void removeOverhead(row)}
-                      disabled={deletingId === row.id}
-                      title="Delete overhead"
-                      className="rounded-lg border border-red-100 bg-red-50 p-1.5 text-red-600 transition hover:bg-red-100 disabled:opacity-50 print:hidden"
-                    >
-                      {deletingId === row.id ? (
-                        <Loader2 size={13} className="animate-spin" />
-                      ) : (
-                        <Trash2 size={13} />
-                      )}
-                    </button>
-                  </div>
-                </li>
-              ))}
+              {overheads.map((row) => {
+                const busy = busyId === row.id;
+                const isAdjusting = adjustingId === row.id;
+                const adjustCount = row.adjustments.filter((event) => event.action === 'adjust').length;
+                // Rows saved before Phase 10 fall back to the "added" line so the
+                // trail is never empty.
+                const trail: CompanyOverheadAdjustment[] =
+                  row.adjustments.length > 0
+                    ? row.adjustments
+                    : [
+                        {
+                          id: `${row.id}-created`,
+                          overheadId: row.id,
+                          action: 'create',
+                          delta: row.originalAmount,
+                          amountBefore: 0,
+                          amountAfter: row.originalAmount,
+                          notes: '',
+                          createdAt: row.createdAt,
+                        },
+                      ];
+                return (
+                  <li key={row.id} className={row.isDeleted ? 'bg-gray-50/70 px-4 py-3' : 'px-4 py-3'}>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p
+                          className={`text-sm font-bold ${
+                            row.isDeleted ? 'text-gray-400 line-through' : 'text-gray-900'
+                          }`}
+                        >
+                          {row.label}
+                        </p>
+                        {row.notes ? <p className="text-[11px] text-gray-500">{row.notes}</p> : null}
+                        {row.isDeleted ? (
+                          <p className="mt-1 inline-flex items-center gap-1 rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-bold text-red-600">
+                            <Trash2 size={10} />
+                            Deleted {formatDateShort(row.deletedAt) || 'just now'} ·{' '}
+                            {formatSalary(row.deletedAmount, displayCurrency)} removed
+                          </p>
+                        ) : (
+                          <p className="mt-1 text-[10px] font-semibold text-gray-400">
+                            Started at {formatSalary(row.originalAmount, displayCurrency)}
+                            {adjustCount > 0 ? ` · ${adjustCount} adjustment${adjustCount === 1 ? '' : 's'}` : ''}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`mr-1 text-sm font-extrabold tabular-nums ${
+                            row.isDeleted ? 'text-gray-400' : 'text-gray-900'
+                          }`}
+                        >
+                          {formatSalary(row.amount, displayCurrency)}
+                        </span>
+                        {row.isDeleted ? (
+                          <button
+                            type="button"
+                            onClick={() => void restoreOverhead(row)}
+                            disabled={busy}
+                            title="Restore this overhead"
+                            className="rounded-lg border border-gray-200 bg-white p-1.5 text-gray-600 transition hover:bg-gray-100 disabled:opacity-50 print:hidden"
+                          >
+                            {busy ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openAdjust(row, 1)}
+                              disabled={busy}
+                              title="Add to this overhead"
+                              className="rounded-lg border border-emerald-100 bg-emerald-50 p-1.5 text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 print:hidden"
+                            >
+                              <Plus size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openAdjust(row, -1)}
+                              disabled={busy}
+                              title="Subtract from this overhead"
+                              className="rounded-lg border border-amber-100 bg-amber-50 p-1.5 text-amber-700 transition hover:bg-amber-100 disabled:opacity-50 print:hidden"
+                            >
+                              <Minus size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void removeOverhead(row)}
+                              disabled={busy}
+                              title="Delete overhead (kept as PKR 0.00 for the audit trail)"
+                              className="rounded-lg border border-red-100 bg-red-50 p-1.5 text-red-600 transition hover:bg-red-100 disabled:opacity-50 print:hidden"
+                            >
+                              {busy ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Audit trail: added, every +/- and the deletion. */}
+                    <div className="mt-1.5 space-y-0.5 border-l-2 border-gray-100 pl-2">
+                      {trail.map((event) => (
+                        <p key={event.id} className="flex items-start gap-1 text-[10px] font-medium text-gray-500">
+                          <History size={10} className="mt-0.5 shrink-0 text-gray-400" />
+                          <span>
+                            {formatDateShort(event.createdAt) ? `${formatDateShort(event.createdAt)} · ` : ''}
+                            {adjustmentLine(event, displayCurrency)}
+                          </span>
+                        </p>
+                      ))}
+                    </div>
+
+                    {/* +/- panel */}
+                    {isAdjusting ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-gray-200 bg-gray-50 p-2 print:hidden">
+                        <span
+                          className={`rounded-lg px-2 py-1 text-[10px] font-extrabold uppercase tracking-wide ${
+                            adjustSign === 1 ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {adjustSign === 1 ? 'Add (+)' : 'Subtract (-)'}
+                        </span>
+                        <input
+                          value={adjustValue}
+                          onChange={(event) => setAdjustValue(event.target.value.replace(/[^0-9.]/g, ''))}
+                          inputMode="decimal"
+                          placeholder="Amount"
+                          className="w-24 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                        <input
+                          value={adjustNote}
+                          onChange={(event) => setAdjustNote(event.target.value)}
+                          maxLength={300}
+                          placeholder="Reason (optional)"
+                          className="min-w-[10rem] flex-1 rounded-lg border border-gray-200 bg-white px-2 py-1.5 text-xs outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void applyAdjustment(row)}
+                          disabled={adjusting}
+                          className={`flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-bold text-white transition disabled:opacity-50 ${
+                            adjustSign === 1 ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-amber-600 hover:bg-amber-700'
+                          }`}
+                        >
+                          {adjusting ? <Loader2 size={12} className="animate-spin" /> : null}
+                          {adjustSign === 1 ? 'Apply +' : 'Apply -'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={closeAdjust}
+                          className="rounded-lg px-2 py-1.5 text-xs font-bold text-gray-500 hover:text-gray-700"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           )}
 
@@ -562,7 +821,7 @@ export default function CompanyExpensesPage() {
               </p>
               <p className="mt-0.5 text-[11px] text-gray-500">
                 {formatPayPeriod(period)} · {monthSlips.length} salary record{monthSlips.length === 1 ? '' : 's'} ·{' '}
-                {overheads.length} overhead{overheads.length === 1 ? '' : 's'}
+                {activeOverheads.length} overhead{activeOverheads.length === 1 ? '' : 's'}
               </p>
             </div>
             <div className="text-right">
@@ -581,6 +840,8 @@ export default function CompanyExpensesPage() {
         <p className="mt-3 text-[11px] leading-relaxed text-gray-400">
           Salary figures are read from the saved payslips, so a correction made in Payroll (overtime, absent days,
           advance salary) is reflected here immediately. Overheads are stored per month and never touch the payslips.
+          Every <b>+</b> / <b>-</b> is stored with its date and reason, and a deleted overhead stays listed as PKR 0.00
+          with the date and amount that were removed, so the month&apos;s audit trail is never lost.
         </p>
       </div>
     </div>

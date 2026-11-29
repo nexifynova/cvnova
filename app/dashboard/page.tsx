@@ -40,6 +40,9 @@ export default function Dashboard() {
   const [replySending, setReplySending] = useState<string | null>(null);
   const [jobs, setJobs] = useState<any[]>([]);
   const [companies, setCompanies] = useState<any[]>([]);
+  // Phase 9 / 10 - separate list for the "Share CV with companies" modal. It is
+  // loaded independently of the admin's "Listed Companies" display switch.
+  const [shareCompanies, setShareCompanies] = useState<any[]>([]);
   // Phase 9 - checkbox sharing: one CV shared with many companies.
   const [companyShareDoc, setCompanyShareDoc] = useState<any>(null);
   const [companyShares, setCompanyShares] = useState<DocumentCompanyShare[]>([]);
@@ -318,6 +321,21 @@ export default function Dashboard() {
   };
 
   // Phase 9 - which companies already received each CV (checkbox sharing).
+  /**
+   * Phase 9 / 10 - the checkbox list of companies a CV can be shared with.
+   * Loaded with `?scope=share` so it still works while the admin keeps the
+   * "Listed Companies" dashboard box switched off.
+   */
+  const loadShareCompanies = async () => {
+    try {
+      const res = await authedFetch('/api/companies?scope=share');
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.companies)) setShareCompanies(data.companies);
+    } catch {
+      /* company sharing list unavailable */
+    }
+  };
+
   const loadCompanyShares = async () => {
     try {
       const res = await authedFetch('/api/documents/company-shares');
@@ -335,7 +353,7 @@ export default function Dashboard() {
     setCompanyShareDoc(doc);
     setCompanyShareQuery('');
     setShareCompanyIds(sharesForDocument(doc.id).map((share) => share.companyId));
-    if (companies.length === 0) await loadCompanies();
+    if (shareCompanies.length === 0) await loadShareCompanies();
   };
 
   const toggleShareCompany = (companyId: string) => {
@@ -1018,7 +1036,7 @@ export default function Dashboard() {
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setShareCompanyIds(companies.map((company: any) => String(company.id)))}
+                  onClick={() => setShareCompanyIds(shareCompanies.map((company: any) => String(company.id)))}
                   className="text-indigo-600 hover:text-indigo-800"
                 >
                   Select all
@@ -1034,12 +1052,12 @@ export default function Dashboard() {
             </div>
 
             <div className="mt-2 max-h-64 overflow-y-auto rounded-xl border border-gray-100 divide-y divide-gray-100">
-              {companies.length === 0 ? (
+              {shareCompanies.length === 0 ? (
                 <p className="p-6 text-center text-xs text-gray-500">
-                  No listed companies yet. Companies appear here once they register and are approved.
+                  No approved companies yet. A company appears here once its registration is approved.
                 </p>
               ) : (
-                companies
+                shareCompanies
                   .filter((company: any) => {
                     const query = companyShareQuery.trim().toLowerCase();
                     if (!query) return true;

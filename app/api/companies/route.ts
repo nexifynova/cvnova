@@ -6,12 +6,17 @@ import { createAdminClient, getUserFromRequest, isCompanyUser } from '@/lib/supa
  * box. Rows are served through the service role because `companies` only
  * exposes a company's own record to authenticated users.
  *
- * Visibility is controlled by the admin switch `show_listed_companies`.
+ * `?scope=share` is used by the "Share CV with companies" checkbox modal: that
+ * list must work even when the admin has hidden the "Listed Companies" box
+ * (`show_listed_companies = false`), because sharing a CV is a privacy action,
+ * not a dashboard widget. Only approved companies are ever returned.
  */
 export async function GET(req: Request) {
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  if (isCompanyUser(user)) return NextResponse.json({ companies: [], enabled: false });
+
+  const forSharing = (new URL(req.url).searchParams.get('scope') || '').toLowerCase() === 'share';
+  if (isCompanyUser(user) && !forSharing) return NextResponse.json({ companies: [], enabled: false });
 
   try {
     const admin = createAdminClient();
@@ -26,7 +31,7 @@ export async function GET(req: Request) {
     ]);
 
     if (error) throw error;
-    if (settings && settings.show_listed_companies === false) {
+    if (!forSharing && settings && settings.show_listed_companies === false) {
       return NextResponse.json({ companies: [], enabled: false });
     }
 

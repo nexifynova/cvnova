@@ -61,6 +61,21 @@ export type EmployeeIncrement = {
   createdAt: string;
 };
 
+/** Phase 10 - one line of the overhead audit trail. */
+export type OverheadAdjustmentAction = 'create' | 'adjust' | 'delete' | 'restore';
+
+export type CompanyOverheadAdjustment = {
+  id: string;
+  overheadId: string;
+  action: OverheadAdjustmentAction;
+  /** +500 = added, -500 = subtracted. */
+  delta: number;
+  amountBefore: number;
+  amountAfter: number;
+  notes: string;
+  createdAt: string;
+};
+
 /** Phase 9 - a non-salary company expense for one month. */
 export type CompanyOverhead = {
   id: string;
@@ -69,6 +84,14 @@ export type CompanyOverhead = {
   label: string;
   amount: number;
   notes: string;
+  /** Phase 10 - the amount it was added with (audit baseline). */
+  originalAmount: number;
+  /** Phase 10 - soft deleted rows stay in the report with amount 0. */
+  isDeleted: boolean;
+  deletedAt: string;
+  deletedAmount: number;
+  /** Phase 10 - every + / - / delete / restore event, oldest first. */
+  adjustments: CompanyOverheadAdjustment[];
   createdAt: string;
 };
 
@@ -296,14 +319,43 @@ export function mapEmployeeIncrement(row: any): EmployeeIncrement {
   };
 }
 
-/** Row -> view model for one month-wise overhead. */
+/** Row -> view model for one overhead audit event. */
+export function mapCompanyOverheadAdjustment(row: any): CompanyOverheadAdjustment {
+  const action = toText(row?.action).toLowerCase();
+  return {
+    id: String(row?.id || ''),
+    overheadId: row?.overhead_id ? String(row.overhead_id) : '',
+    action: (['create', 'adjust', 'delete', 'restore'].includes(action)
+      ? action
+      : 'adjust') as OverheadAdjustmentAction,
+    delta: Math.round((Number(row?.delta) || 0) * 100) / 100,
+    amountBefore: money(row?.amount_before),
+    amountAfter: money(row?.amount_after),
+    notes: toText(row?.notes),
+    createdAt: row?.created_at ? String(row.created_at) : '',
+  };
+}
+
+/** Row -> view model for one month-wise overhead (with its audit trail). */
 export function mapCompanyOverhead(row: any): CompanyOverhead {
+  const rawEvents = row?.adjustments ?? row?.company_overhead_adjustments;
+  const adjustments = (Array.isArray(rawEvents) ? rawEvents : [])
+    .map(mapCompanyOverheadAdjustment)
+    .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+  const amount = money(row?.amount);
+  const originalAmount = money(row?.original_amount) || adjustments[0]?.amountAfter || amount;
+  const isDeleted = row?.is_deleted === true;
   return {
     id: String(row?.id || ''),
     period: toText(row?.period),
     label: toText(row?.label) || 'Overhead',
-    amount: money(row?.amount),
+    amount,
     notes: toText(row?.notes),
+    originalAmount,
+    isDeleted,
+    deletedAt: row?.deleted_at ? String(row.deleted_at) : '',
+    deletedAmount: money(row?.deleted_amount),
+    adjustments,
     createdAt: row?.created_at ? String(row.created_at) : '',
   };
 }
@@ -505,19 +557,19 @@ export function normalizePayslipCalc(
 }
 
 /**
- * Applies the auto-calculations on top of the typed amounts:
- *   overtime        <- (hours + minutes) x hourly rate, when a rate is set
+ * Applies the derived calculation on top of the typed amounts:
  *   absentDeduction <- per-day salary x absent days, when days are logged
+ *
+ * Overtime is NOT derived any more: it is a plain earning the company types by
+ * hand (like bonus or any allowance) and is carried through exactly as saved.
+ * Older slips may still carry `overtimeRate` / `overtimeHours`; those values are
+ * kept only as history and never overwrite the overtime amount again.
  * The advance salary is simply carried through as a deduction.
  */
 export function applyPayslipCalc(amounts: PayslipAmounts, calc: PayslipCalc): PayslipAmounts {
-  const overtime =
-    calc.overtimeRate > 0
-      ? calcOvertimeAmount(calc.overtimeRate, calc.overtimeHours, calc.overtimeMinutes)
-      : amounts.overtime;
   const absentDeduction =
     calc.absentDays > 0 ? calcAbsentDeduction(calc.perDaySalary, calc.absentDays) : amounts.absentDeduction;
-  return { ...amounts, overtime, absentDeduction };
+  return { ...amounts, absentDeduction };
 }
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
