@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -60,7 +60,20 @@ import {
  *   overtime        = (per hour / 60) x (hours x 60 + minutes)
  *   absentDeduction = (basic / salary days) x absent days
  *
- * Both need an input first, so an untouched slip never shows a made-up amount.
+ * Both are recomputed on every keystroke, so clearing the absent days (or the
+ * per-hour amount) drops the figure back to 0 immediately - an old calculated
+ * value is never carried over.
+ *
+ * Basic salary always starts from the salary appointed on the compliance roster:
+ * the latest appointed salary wins over an older saved slip, so a raise cannot be
+ * hidden. The amber note above the form explains the difference and offers the
+ * saved figure back for historic months.
+ *
+ * The editor is only reloaded when the record on the desk changes (employee, pay
+ * month, saved version or appointed salary). Re-fetching the lists therefore
+ * never rewrites a field the recruiter typed but has not saved - nothing is
+ * written to the database until Save / Save & share is pressed.
+ *
  * Save keeps it internal, "Save & share" publishes it to the employee's own
  * dashboard ("My Payslips"), and Print sends the sheet alone to the printer via
  * `printPayslip()`.
@@ -118,6 +131,26 @@ const formFromAmounts = (amounts?: PayslipAmounts): AmountForm => {
 
 /** 0 -> '' so the input shows a placeholder instead of "0". */
 const moneyText = (value: number): string => (value ? String(value) : '');
+
+/**
+ * Saved slip -> editable form.
+ *
+ * Only the figures the recruiter actually typed are loaded back. The derived
+ * ones are dropped so the live calculation rebuilds them from today's inputs:
+ *
+ *   absentDeduction  never typed (per day x absent days) - always rebuilt
+ *   overtime         dropped when a per-hour amount produced it, so clearing the
+ *                    per-hour amount cannot resurrect an old calculated value
+ *
+ * Without this, a saved slip kept feeding its own old absent deduction / overtime
+ * back into the form and "Save" wrote the same stale figure again.
+ */
+const editableFormFromSlip = (slip: CompanyPayslip): AmountForm => {
+  const next = formFromAmounts(slip.amounts);
+  next.absentDeduction = '';
+  if (slip.calc.overtimeRate > 0) next.overtime = '';
+  return next;
+};
 
 const blankCalcForm = (periodStart = '', periodEnd = ''): CalcForm => ({
   periodStart,
@@ -217,48 +250,6 @@ export default function CompanyPayrollPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [router]);
 
-  /**
-   * Loading a different employee / month reloads the saved slip into the form,
-   * which is what makes "edit last month's slip" a one-click action.
-   *
-   * A month WITHOUT a saved slip starts from the salary appointed on the
-   * compliance roster (never a blank basic salary), so "Appointed salary" on
-   * /company/employees and the payroll desk always agree. A saved slip that was
-   * stored with a 0 basic salary (saved before the salary was appointed) is also
-   * topped up from the roster, so an old empty slip cannot hide a later raise.
-   */
-  useEffect(() => {
-    if (!selectedId || !payPeriod) return;
-    const slip = findPayslip(payslips, selectedId, payPeriod);
-    const roster = employees.find((employee) => employee.id === selectedId) || null;
-    const appointed = roster && roster.basicSalary > 0 ? moneyText(roster.basicSalary) : '';
-
-    if (slip) {
-      const next = formFromAmounts(slip.amounts);
-      // Empty basic on the saved slip -> fall back to the appointed salary.
-      if (!next.basicSalary && appointed) next.basicSalary = appointed;
-      setForm(next);
-      setNotes(slip.notes || '');
-      if (slip.currency) setCurrency(slip.currency);
-      else if (roster?.salaryCurrency) setCurrency(roster.salaryCurrency);
-      // Phase 9 - the saved date range / absent / advance reload too.
-      setCalcForm(calcFormFromCalc(slip.calc, payPeriod));
-      return;
-    }
-
-    const next = blankForm();
-    if (appointed) next.basicSalary = appointed;
-    setForm(next);
-    setNotes('');
-    if (roster?.salaryCurrency) setCurrency(roster.salaryCurrency);
-    setCalcForm(calcFormFromCalc(undefined, payPeriod));
-  }, [selectedId, payPeriod, payslips, employees]);
-
-  const logout = async () => {
-    await supabase.auth.signOut();
-    router.replace('/company');
-  };
-
   const selectedEmployee = useMemo(
     () => employees.find((employee) => employee.id === selectedId) || null,
     [employees, selectedId],
@@ -269,21 +260,108 @@ export default function CompanyPayrollPage() {
     [payslips, selectedId, payPeriod],
   );
 
-  /**
-   * A saved slip keeps the salary it was saved with (payroll history must not
-   * rewrite itself). When the roster salary was raised afterwards, the desk says
-   * so and offers a one-click update instead of silently ignoring the raise.
-   */
+  /** Salary appointed on the compliance roster - the source of truth for Basic. */
   const appointedSalary = selectedEmployee?.basicSalary || 0;
+  const rosterCurrency = selectedEmployee?.salaryCurrency || '';
   const savedBasicSalary = savedSlip?.amounts.basicSalary || 0;
+
+  /**
+   * Identity of the record on the desk. The form is reloaded ONLY when this key
+   * changes - a re-fetch of the employees / payslips lists (mount, Refresh, a
+   * delete, a background reload) must never rewrite fields the recruiter typed
+   * but has not saved yet. That was the "auto-save / refresh glitch": every
+   * re-fetch produced new arrays, re-ran the loader and snapped the inputs back
+   * to the old saved values.
+   */
+  const draftKey = [
+    selectedId || '-',
+    payPeriod || '-',
+    savedSlip?.id || 'new',
+    savedSlip?.updatedAt || '',
+    appointedSalary,
+    rosterCurrency,
+  ].join('|');
+
+  /**
+   * Employee + month + appointed salary. When this changes the slip is opened
+   * fresh, so Basic salary is taken from the roster again (a raise always lands).
+   * A new saved version of the same slip does NOT reset an edited Basic salary.
+   */
+  const contextKey = `${selectedId || '-'}|${payPeriod || '-'}|${appointedSalary}`;
+  const lastContext = useRef('');
+
+  /**
+   * Loads the saved slip (or the defaults for a fresh month) into the editor.
+   *
+   *   - Basic salary  <- salary appointed on the roster (latest value wins, an
+   *                      old saved slip can never hide a raise)
+   *   - everything else <- the saved slip, or blank for a month with no slip
+   *
+   * Derived figures are dropped by `editableFormFromSlip`, so nothing is
+   * re-saved unless the recruiter presses Save.
+   */
+  useEffect(() => {
+    if (!selectedId || !payPeriod) return;
+    const contextChanged = lastContext.current !== contextKey;
+    lastContext.current = contextKey;
+
+    if (savedSlip) {
+      const next = editableFormFromSlip(savedSlip);
+      // The appointed salary overrides the stored one whenever the slip is
+      // opened; a Basic salary typed while this slip was already open is kept
+      // (that is a deliberate edit, e.g. a part month).
+      if (appointedSalary > 0 && (contextChanged || !next.basicSalary)) {
+        next.basicSalary = moneyText(appointedSalary);
+      }
+      setForm(next);
+      setNotes(savedSlip.notes || '');
+      setCurrency(savedSlip.currency || rosterCurrency || 'PKR');
+      // Phase 9 - the saved date range / absent / advance reload too.
+      setCalcForm(calcFormFromCalc(savedSlip.calc, payPeriod));
+      return;
+    }
+
+    const next = blankForm();
+    if (appointedSalary > 0) next.basicSalary = moneyText(appointedSalary);
+    setForm(next);
+    setNotes('');
+    if (rosterCurrency) setCurrency(rosterCurrency);
+    setCalcForm(calcFormFromCalc(undefined, payPeriod));
+    // draftKey / contextKey carry every input this effect reads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]);
+
+  const logout = async () => {
+    await supabase.auth.signOut();
+    router.replace('/company');
+  };
+
+  /**
+   * The saved slip still stores a different basic salary than the roster
+   * appoints. The editor already shows the appointed salary, so the banner only
+   * explains what will be written and offers the historic slip as an escape
+   * hatch (previous months must not be rewritten by accident).
+   */
   const salaryOutOfSync =
     Boolean(savedSlip) && appointedSalary > 0 && Math.abs(savedBasicSalary - appointedSalary) > 0.009;
+  /** The Basic salary field already carries the appointed salary. */
+  const basicFollowsAppointed =
+    appointedSalary > 0 && Math.abs(money(form.basicSalary) - appointedSalary) < 0.01;
 
   const applyAppointedSalary = () => {
     if (!selectedEmployee || appointedSalary <= 0) return;
     setForm((current) => ({ ...current, basicSalary: moneyText(appointedSalary) }));
     setFlash(
-      `Basic salary set to the appointed ${formatSalary(appointedSalary, selectedEmployee.salaryCurrency || currency)}. Press Save slip to store it.`,
+      `Basic salary set to the appointed ${formatSalary(appointedSalary, selectedEmployee.salaryCurrency || currency)}. Press ${savedSlip ? 'Update slip' : 'Save slip'} to store it.`,
+    );
+  };
+
+  /** Keeps the salary this slip was saved with (historic months). */
+  const keepSavedSalary = () => {
+    if (savedBasicSalary <= 0) return;
+    setForm((current) => ({ ...current, basicSalary: moneyText(savedBasicSalary) }));
+    setFlash(
+      `Basic salary kept at the saved ${formatSalary(savedBasicSalary, savedSlip?.currency || currency)}. Saving now stores this slip as it is.`,
     );
   };
 
@@ -516,7 +594,7 @@ export default function CompanyPayrollPage() {
     setSelectedId(slip.employeeId);
     setPayPeriod(slip.payPeriod);
     setCurrency(slip.currency || 'PKR');
-    setForm(formFromAmounts(slip.amounts));
+    setForm(editableFormFromSlip(slip));
     setCalcForm(calcFormFromCalc(slip.calc, slip.payPeriod));
     setNotes(slip.notes);
   };
@@ -742,22 +820,40 @@ export default function CompanyPayrollPage() {
               {/* Where the numbers came from - answers "why is this filled by itself?". */}
               <p className="mt-2 text-[11px] leading-relaxed text-gray-500">
                 {savedSlip
-                  ? `Editing the saved slip for ${formatPayPeriod(payPeriod)}: every figure below was loaded from that saved slip. Change any field and press Save to update it.`
+                  ? `Editing the saved slip for ${formatPayPeriod(payPeriod)}: the figures below were loaded from it. Basic salary follows the salary appointed on your roster. Nothing is written back until you press Update slip.`
                   : 'No slip is saved for this month yet, so Basic salary is pre-filled from the salary appointed on the roster. Allowances and overtime stay blank until you type them.'}
               </p>
 
               {salaryOutOfSync ? (
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2">
                   <p className="text-[11px] font-semibold text-amber-900">
-                    The salary appointed on the roster is {formatSalary(appointedSalary, selectedEmployee?.salaryCurrency || currency)},
-                    but this saved slip uses {formatSalary(savedBasicSalary, savedSlip?.currency || currency)}.
+                    {basicFollowsAppointed ? (
+                      <>
+                        Basic salary follows the salary appointed on the roster:{' '}
+                        {formatSalary(appointedSalary, selectedEmployee?.salaryCurrency || currency)}. This saved slip
+                        stored {formatSalary(savedBasicSalary, savedSlip?.currency || currency)} - press Update slip to
+                        store the appointed salary.
+                      </>
+                    ) : (
+                      <>
+                        The salary appointed on the roster is{' '}
+                        {formatSalary(appointedSalary, selectedEmployee?.salaryCurrency || currency)}, but this slip uses{' '}
+                        {formatSalary(savedBasicSalary, savedSlip?.currency || currency)}.
+                      </>
+                    )}
                   </p>
                   <button
                     type="button"
-                    onClick={applyAppointedSalary}
-                    className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white transition hover:bg-amber-700"
+                    onClick={basicFollowsAppointed ? keepSavedSalary : applyAppointedSalary}
+                    className={
+                      basicFollowsAppointed
+                        ? 'rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-bold text-amber-800 transition hover:bg-amber-100'
+                        : 'rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white transition hover:bg-amber-700'
+                    }
                   >
-                    Use appointed salary
+                    {basicFollowsAppointed
+                      ? `Keep saved ${formatSalary(savedBasicSalary, savedSlip?.currency || currency)}`
+                      : 'Use appointed salary'}
                   </button>
                 </div>
               ) : null}

@@ -571,18 +571,18 @@ export function normalizePayslipCalc(
 /**
  * Applies the derived calculation on top of the typed amounts:
  *
- *   absentDeduction <- per-day salary x absent days, when days are logged
+ *   absentDeduction <- per-day salary x absent days (always recomputed)
  *   overtime        <- (per hour / 60) x (hours x 60 + minutes), when a per-hour
- *                      amount is typed
+ *                      amount is typed, otherwise the typed lump sum
  *
- * A slip without a per-hour amount keeps its typed overtime untouched, so a
- * lump-sum overtime entry still works. Nothing is ever derived without an input,
- * which is why an untouched slip shows an overtime of 0 (never a made-up 750).
- * The advance salary is simply carried through as a deduction.
+ * The absent deduction is derived on every pass, so clearing the absent days
+ * (or the basic salary) drops it straight back to 0 instead of holding on to the
+ * previous figure. Overtime without a per-hour amount keeps its typed value, so
+ * a lump-sum entry still works and an untouched slip still shows 0 (never a
+ * made-up 750). The advance salary is simply carried through as a deduction.
  */
 export function applyPayslipCalc(amounts: PayslipAmounts, calc: PayslipCalc): PayslipAmounts {
-  const absentDeduction =
-    calc.absentDays > 0 ? calcAbsentDeduction(calc.perDaySalary, calc.absentDays) : amounts.absentDeduction;
+  const absentDeduction = calcAbsentDeduction(calc.perDaySalary, calc.absentDays);
   const overtime =
     calc.overtimeRate > 0
       ? calcOvertimeAmount(calc.overtimeRate, calc.overtimeHours, calc.overtimeMinutes)
