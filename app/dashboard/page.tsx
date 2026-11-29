@@ -3,12 +3,14 @@
 import { useEffect, useState } from 'react';
 import { supabase, authedFetch } from '@/lib/supabase';
 import { useRouter } from 'next/navigation';
-import { FileText, LogOut, Plus, ExternalLink, Loader2, Mail, Briefcase, CreditCard, Clock, CheckCircle2, XCircle, ShieldCheck, Crown, Search, Filter, Calendar, Edit2, X, Share2, RefreshCw, Trash2, Send, EyeOff, MessageSquare, AlertTriangle, Building2 } from 'lucide-react';
+import { FileText, LogOut, Plus, ExternalLink, Loader2, Mail, Briefcase, CreditCard, Clock, CheckCircle2, XCircle, ShieldCheck, Crown, Search, Filter, Calendar, Edit2, X, Share2, RefreshCw, Trash2, Send, EyeOff, MessageSquare, AlertTriangle, Building2, Wallet, Printer } from 'lucide-react';
 import Link from 'next/link';
 import AtsBadge from '@/components/AtsBadge';
 import PlanBadge from '@/components/PlanBadge';
 import { getTemplate } from '@/lib/templates';
 import JobFieldsDropdown from '@/components/JobFieldsDropdown';
+import PayslipSheet, { payslipFromCompanySlip, printPayslip } from '@/components/company/PayslipSheet';
+import { formatPayPeriod, formatSalary, type EmployeePayslip } from '@/lib/payroll';
 
 // Plan name -> the app_settings column holding that plan's CV allowance
 const PLAN_CV_SETTING_KEY: Record<string, string> = {
@@ -40,6 +42,11 @@ export default function Dashboard() {
   const [companies, setCompanies] = useState<any[]>([]);
   const [applyingJob, setApplyingJob] = useState<string | null>(null);
   const [jobCvChoice, setJobCvChoice] = useState<Record<string, string>>({});
+
+  // Payslips an employer shared with this candidate (admin-toggleable).
+  const [payslips, setPayslips] = useState<EmployeePayslip[]>([]);
+  const [payslipsEnabled, setPayslipsEnabled] = useState(false);
+  const [payslipOpen, setPayslipOpen] = useState<EmployeePayslip | null>(null);
 
   // Filters & Modals State
   const [searchTerm, setSearchTerm] = useState('');
@@ -128,7 +135,7 @@ export default function Dashboard() {
     const { data: pays } = await supabase.from('payments').select('*').eq('user_id', user.id).eq('status', 'approved').order('created_at', { ascending: false });
     if (pays) setPayments(pays);
 
-    await Promise.all([loadAccountState(), loadInbox(), loadJobs(), loadCompanies()]);
+    await Promise.all([loadAccountState(), loadInbox(), loadJobs(), loadCompanies(), loadPayslips()]);
     
     setLoading(false);
   };
@@ -280,7 +287,20 @@ export default function Dashboard() {
     }
   };
 
-  // Registered companies shown beside the latest jobs (admin-toggleable).
+  // Payslips are only returned when the employer shared them and the admin
+  // feature flag is on; `enabled: false` hides the whole section.
+  const loadPayslips = async () => {
+    try {
+      const res = await authedFetch('/api/employee/payslips');
+      const data = await res.json();
+      if (!res.ok) return;
+      setPayslipsEnabled(data.enabled !== false);
+      if (Array.isArray(data.payslips)) setPayslips(data.payslips);
+    } catch {
+      /* payslip sharing not enabled yet */
+    }
+  };
+
   const loadCompanies = async () => {
     try {
       const res = await authedFetch('/api/companies');
@@ -732,6 +752,65 @@ export default function Dashboard() {
               )}
             </div>
           )}
+        </div>
+        )}
+
+        {payslipsEnabled && (
+        <div className="bg-white p-6 rounded-2xl shadow-sm border border-gray-100 mb-6">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
+            <div className="flex items-center gap-2"><Wallet className="text-emerald-600" size={20} /><h2 className="text-lg font-bold text-gray-900">My Payslips</h2></div>
+            <span className="text-xs font-semibold text-gray-500">{payslips.length} slip{payslips.length === 1 ? '' : 's'} shared with you</span>
+          </div>
+
+          {payslips.length === 0 ? (
+            <p className="text-sm text-gray-500">
+              No salary slips yet. When an employer shares a slip with your account, it appears here.
+            </p>
+          ) : (
+            <div className="divide-y divide-gray-100">
+              {payslips.map((slip) => (
+                <div key={slip.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-bold text-gray-900">
+                      {slip.companyName} — {formatPayPeriod(slip.payPeriod)}
+                    </p>
+                    <p className="text-xs text-gray-500">
+                      Net pay {formatSalary(slip.netSalary, slip.currency)}
+                      {slip.sharedAt ? ` · shared ${new Date(slip.sharedAt).toLocaleDateString()}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setPayslipOpen(slip)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-100"
+                  >
+                    <FileText size={14} /> View slip
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        )}
+
+        {payslipOpen && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4 md:p-8">
+          <div className="w-full max-w-[820px] rounded-2xl bg-white shadow-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-bold text-gray-900">{payslipOpen.companyName}</p>
+                <p className="text-xs text-gray-500">{formatPayPeriod(payslipOpen.payPeriod)}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={printPayslip} className="inline-flex items-center gap-1.5 rounded-lg bg-gray-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-black">
+                  <Printer size={14} /> Print
+                </button>
+                <button onClick={() => setPayslipOpen(null)} aria-label="Close payslip" className="rounded-lg border border-gray-200 p-1.5 text-gray-500 hover:bg-gray-50">
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <PayslipSheet data={payslipFromCompanySlip(payslipOpen, payslipOpen.companyName)} />
+          </div>
         </div>
         )}
 

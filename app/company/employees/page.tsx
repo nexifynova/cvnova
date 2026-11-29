@@ -9,6 +9,7 @@ import {
   Briefcase,
   Building2,
   CalendarDays,
+  Eye,
   FileText,
   Loader2,
   LogOut,
@@ -20,9 +21,13 @@ import {
   Search,
   Trash2,
   Users,
+  Wallet,
+  X,
 } from 'lucide-react';
 import { authedFetch, supabase } from '@/lib/supabase';
 import type { CompanyAccess } from '@/lib/company-access';
+import AtsBadge from '@/components/AtsBadge';
+import CVTemplateRenderer from '@/components/cv/CVTemplateRenderer';
 import EmployeeCreateModal from '@/components/company/EmployeeCreateModal';
 import EmployeeEditModal from '@/components/company/EmployeeEditModal';
 import {
@@ -49,6 +54,23 @@ type EmployeesResponse = {
   shown: number;
   access: CompanyAccess;
   company?: { name?: string };
+  /** Phase 8 - admin feature switches (absent = enabled). */
+  flags?: { payroll?: boolean; payslipSharing?: boolean; employeeCv?: boolean };
+};
+
+/** Shape of GET /api/company/employees/cv?id=... */
+type EmployeeCvResponse = {
+  document: {
+    id: string;
+    template: string;
+    templateName: string;
+    ats: any;
+    createdAt: string;
+    canContact: boolean;
+    contact: any;
+    fullData: any;
+  };
+  employee: { id: string; empId: string; fullName: string; appliedField: string; joinedOn: string };
 };
 
 export default function CompanyEmployeesPage() {
@@ -66,6 +88,11 @@ export default function CompanyEmployeesPage() {
   const [flash, setFlash] = useState('');
   const [editing, setEditing] = useState<CompanyEmployee | null>(null);
   const [deletingId, setDeletingId] = useState('');
+  const [flags, setFlags] = useState({ payroll: true, payslipSharing: true, employeeCv: true });
+  const [cvView, setCvView] = useState<{ employee: CompanyEmployee; doc: EmployeeCvResponse | null; error: string } | null>(
+    null,
+  );
+  const [cvLoading, setCvLoading] = useState(false);
 
   const load = async (field = fieldFilter) => {
     setLoading(true);
@@ -79,6 +106,13 @@ export default function CompanyEmployeesPage() {
       setEmployees(Array.isArray(data.employees) ? data.employees : []);
       setFields(Array.isArray(data.fields) ? data.fields : []);
       setAccess(data.access || null);
+      if (data.flags) {
+        setFlags({
+          payroll: data.flags.payroll !== false,
+          payslipSharing: data.flags.payslipSharing !== false,
+          employeeCv: data.flags.employeeCv !== false,
+        });
+      }
       if (data.company?.name) setCompanyName(data.company.name);
       setError('');
     } catch (err: any) {
@@ -150,6 +184,55 @@ export default function CompanyEmployeesPage() {
     }
   };
 
+  /**
+   * Phase 8 - "View CV": opens the employee's latest saved CV in a modal.
+   * The API is gated on the admin switch and on the roster row having a linked
+   * CVNova account, so both failures are translated to plain language here.
+   */
+  const openCv = async (employee: CompanyEmployee) => {
+    setError('');
+    setFlash('');
+
+    if (!flags.employeeCv) {
+      setError('Viewing employee CVs is switched off by the CVNova admin.');
+      return;
+    }
+    if (!employee.employeeUserId) {
+      setError(
+        `${employee.fullName} has no CVNova account linked to this roster row yet, so there is no CV to open. ` +
+          'Edit the employee and link their account, then try again.',
+      );
+      return;
+    }
+
+    setCvLoading(true);
+    setCvView({ employee, doc: null, error: '' });
+    try {
+      const res = await authedFetch(`/api/company/employees/cv?id=${encodeURIComponent(employee.id)}`);
+      const data = await res.json();
+      if (!res.ok) {
+        if (data.error === 'employee_cv_view_disabled') {
+          throw new Error('Viewing employee CVs is switched off by the CVNova admin.');
+        }
+        if (data.error === 'employee_account_missing') {
+          throw new Error(`${employee.fullName} has no CVNova account linked to this roster row yet.`);
+        }
+        if (data.error === 'employee_cv_missing') {
+          throw new Error(`${employee.fullName} has not saved a CV on their dashboard yet.`);
+        }
+        if (data.error === 'employee_not_found') {
+          throw new Error('This employee is no longer on your roster. Refresh the page.');
+        }
+        throw new Error(data.error || 'Could not open the CV');
+      }
+      setCvView({ employee, doc: data as EmployeeCvResponse, error: '' });
+    } catch (err: any) {
+      setCvView({ employee, doc: null, error: err?.message || 'Could not open the CV' });
+    } finally {
+      setCvLoading(false);
+    }
+  };
+
   const visible = useMemo(() => {
     const search = query.trim().toLowerCase();
     if (!search) return employees;
@@ -200,6 +283,11 @@ export default function CompanyEmployeesPage() {
             <Link href="/company/dashboard" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
               Dashboard
             </Link>
+            {flags.payroll && (
+              <Link href="/company/payroll" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
+                Payroll
+              </Link>
+            )}
             <Link href="/company/billing" className="hidden text-xs font-bold text-gray-600 hover:text-blue-600 sm:block">
               Billing
             </Link>
@@ -222,6 +310,14 @@ export default function CompanyEmployeesPage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {flags.payroll ? (
+              <Link
+                href="/company/payroll"
+                className="flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-gray-700 transition hover:bg-gray-50"
+              >
+                <Wallet size={14} /> Payroll
+              </Link>
+            ) : null}
             <Link
               href="/company/billing"
               className="flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-gray-700 transition hover:bg-gray-50"
@@ -401,6 +497,19 @@ export default function CompanyEmployeesPage() {
                         <div className="flex items-center justify-end gap-1.5">
                           <button
                             type="button"
+                            onClick={() => void openCv(employee)}
+                            disabled={!flags.employeeCv}
+                            title={
+                              flags.employeeCv
+                                ? `View ${employee.fullName}'s CV`
+                                : 'Viewing employee CVs is switched off by the CVNova admin'
+                            }
+                            className="rounded-lg border border-gray-200 bg-white p-1.5 text-gray-600 transition hover:border-emerald-200 hover:bg-emerald-50 hover:text-emerald-700 disabled:opacity-40"
+                          >
+                            <Eye size={13} />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => {
                               setFlash('');
                               setError('');
@@ -439,6 +548,62 @@ export default function CompanyEmployeesPage() {
           subscriptions are theirs alone; the company only keeps this roster record.
         </p>
       </div>
+
+      {cvView ? (
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4">
+          <div className="my-6 w-full max-w-5xl overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 bg-gray-50 px-5 py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Eye className="text-emerald-600" size={16} />
+                <p className="font-bold text-gray-900">{cvView.employee.fullName}</p>
+                {cvView.doc?.document?.ats ? <AtsBadge tier={cvView.doc.document.ats} size="xs" /> : null}
+                <span className="rounded-full bg-blue-50 px-2 py-0.5 text-[10px] font-bold text-blue-700">
+                  {cvView.employee.appliedField || 'No field'}
+                </span>
+                <span className="font-mono text-[10px] font-bold text-gray-400">
+                  {cvView.employee.empId || 'No Emp ID'}
+                </span>
+                {cvLoading ? <Loader2 size={14} className="animate-spin text-blue-600" /> : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => setCvView(null)}
+                className="rounded-lg p-1.5 text-gray-500 transition hover:bg-gray-200"
+                aria-label="Close CV"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            {cvView.error ? (
+              <div className="m-5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs font-semibold text-amber-900">
+                <AlertCircle size={16} className="mt-0.5 shrink-0" />
+                <p>{cvView.error}</p>
+              </div>
+            ) : cvView.doc ? (
+              <div className="max-h-[80vh] overflow-y-auto bg-gray-100 p-4">
+                <p className="mx-auto mb-2 max-w-[210mm] text-[11px] text-gray-500">
+                  {cvView.doc.document.templateName || 'CV'} ·{' '}
+                  {cvView.doc.document.createdAt
+                    ? `saved ${formatJoinedOn(String(cvView.doc.document.createdAt).slice(0, 10))}`
+                    : 'saved CV'}
+                </p>
+                <div className="mx-auto max-w-[210mm] bg-white shadow">
+                  <CVTemplateRenderer
+                    template={cvView.doc.document.template}
+                    formData={cvView.doc.document.fullData || {}}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="p-16 text-center">
+                <Loader2 className="mx-auto animate-spin text-blue-500" size={26} />
+                <p className="mt-3 text-xs font-semibold text-gray-500">Opening the CV...</p>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
 
       <EmployeeCreateModal
         open={modalOpen}

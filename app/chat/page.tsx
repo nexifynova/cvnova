@@ -1,6 +1,15 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { supabase, authedFetch } from '@/lib/supabase';
@@ -462,11 +471,12 @@ export default function ChatPage() {
     [userId]
   );
 
-  const handleSend = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  // The actual send, shared by the form submit and the Enter key so both paths
+  // behave identically (no duplicated insert logic).
+  const sendDirectMessage = async (raw: string) => {
     if (!userId || !selectedUser || sending) return;
 
-    const text = draft.trim();
+    const text = raw.trim();
     if (!text) return;
 
     setSending(true);
@@ -494,6 +504,27 @@ export default function ChatPage() {
     }
 
     setSending(false);
+  };
+
+  /**
+   * Enter sends, Shift+Enter keeps typing a new line, and Enter pressed while an
+   * IME candidate window is open (Urdu / Arabic / Chinese keyboards) is ignored
+   * so the composition is never submitted by accident.
+   */
+  const handleComposerKeyDown = (
+    event: ReactKeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+    send: (text: string) => void,
+    value: string,
+  ) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    if (!value.trim()) return;
+    send(value);
+  };
+
+  const handleSend = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await sendDirectMessage(draft);
   };
 
   const handleBackToList = () => {
@@ -552,30 +583,35 @@ export default function ChatPage() {
     if (match && selectedCompany?.id !== match.id) void openCompanyConversation(match);
   }, [searchTerm, companies, selectedCompany, openCompanyConversation]);
 
-  const handleSendToCompany = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const sendCompanyMessage = async (raw: string) => {
     if (!selectedCompany || companySending) return;
 
-    const text = companyDraft.trim();
+    const text = raw.trim();
     if (!text) return;
 
+    const companyId = selectedCompany.id;
     setCompanySending(true);
     setCompanyDraft('');
     setErrorMessage(null);
     try {
       const res = await authedFetch('/api/company/messages', {
         method: 'POST',
-        body: JSON.stringify({ companyId: selectedCompany.id, body: text }),
+        body: JSON.stringify({ companyId, body: text }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Message could not be sent');
-      await loadCompanyMessages(selectedCompany.id);
+      await loadCompanyMessages(companyId);
     } catch (err: any) {
       setCompanyDraft(text);
       setErrorMessage(`Message could not be sent: ${err?.message || err}`);
     } finally {
       setCompanySending(false);
     }
+  };
+
+  const handleSendToCompany = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await sendCompanyMessage(companyDraft);
   };
 
   // Sends one saved document into the open conversation. Only the document
@@ -1026,6 +1062,7 @@ export default function ChatPage() {
                       placeholder={`Message ${activeProfile.full_name || 'user'}...`}
                       maxLength={2000}
                       autoComplete="off"
+                      onKeyDown={(event) => handleComposerKeyDown(event, sendDirectMessage, draft)}
                       className="w-full rounded-xl border border-gray-200 px-3.5 py-2.5 text-sm text-gray-800 outline-none transition focus:border-blue-500"
                     />
                     <button
@@ -1145,6 +1182,7 @@ export default function ChatPage() {
                       placeholder={`Message ${selectedCompany.companyName}...`}
                       maxLength={2000}
                       autoComplete="off"
+                      onKeyDown={(event) => handleComposerKeyDown(event, sendCompanyMessage, companyDraft)}
                       className="w-full rounded-xl border border-gray-200 px-3.5 py-2.5 text-sm text-gray-800 outline-none transition focus:border-purple-500"
                     />
                     <button

@@ -36,6 +36,8 @@ function SettingsContent() {
     show_jobs_on_dashboard: true, enable_company_chat: true, show_company_portal: true,
     show_listed_companies: true,
     show_company_inbox: true, golden_circle_enabled: true,
+    enable_payslip_sharing: true, enable_employee_cv_view: true,
+    show_company_payroll: true,
     golden_circle_movement: 100, golden_circle_effect: 'glow',
     job_fields_heading: 'Search Professionals by Field',
     profession_heading: 'Your profession',
@@ -537,6 +539,9 @@ function SettingsContent() {
                 { key: 'golden_circle_enabled', title: 'Golden Circle Animation', desc: 'Show the golden "Special Offer" circle over the landing page hero banner. Distance (0-100%) and sparkle effect are set on the Branding tab.' },
                 { key: 'enable_company_chat', title: 'Company Chat', desc: 'Let companies message matching candidates from their portal and show their company chat ID.' },
                 { key: 'show_company_portal', title: 'Recruiter / Company Portal Button', desc: 'Show the "Recruiter? Company portal" button and the "For Companies" link in the site navigation.' },
+                { key: 'show_company_payroll', title: 'Payroll Module', desc: 'Show the Payroll section in the company portal so recruiters can create, print and share monthly salary slips.' },
+                { key: 'enable_payslip_sharing', title: 'Payslip Sharing (My Payslips)', desc: 'Let recruiters share a salary slip with an employee account, which shows it in "My Payslips" on the candidate dashboard.' },
+                { key: 'enable_employee_cv_view', title: 'Employee CV View', desc: 'Let recruiters open the full CV of a registered employee from the company employees list (View CV).' },
               ].map((item) => (
                 <div key={item.key} className="flex items-center justify-between gap-4 rounded-xl border border-gray-100 bg-gray-50 p-4">
                   <div>

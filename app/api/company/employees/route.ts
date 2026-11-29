@@ -147,8 +147,13 @@ export async function GET(req: Request) {
     const field = (url.searchParams.get('field') || '').trim();
     const search = (url.searchParams.get('q') || '').trim().toLowerCase();
 
-    const [access, { data, error }] = await Promise.all([
+    const [access, settingsResult, { data, error }] = await Promise.all([
       loadCompanyAccess(ctx.admin, ctx.company),
+      ctx.admin
+        .from('app_settings')
+        .select('show_company_payroll, enable_payslip_sharing, enable_employee_cv_view')
+        .eq('id', 1)
+        .maybeSingle(),
       ctx.admin
         .from('company_employees')
         .select(
@@ -161,6 +166,10 @@ export async function GET(req: Request) {
     ]);
 
     if (error) throw error;
+
+    // Admin switches. Every flag defaults to enabled unless the admin turned it
+    // off explicitly, so a missing row/settings read never hides a feature.
+    const settings = (settingsResult?.data || {}) as Record<string, unknown>;
 
     const all = (data || []).map(mapCompanyEmployee);
     const fields = employeeFieldCounts(all);
@@ -180,6 +189,11 @@ export async function GET(req: Request) {
       total: all.length,
       shown: employees.length,
       access,
+      flags: {
+        payroll: settings.show_company_payroll !== false,
+        payslipSharing: settings.enable_payslip_sharing !== false,
+        employeeCv: settings.enable_employee_cv_view !== false,
+      },
       company: { name: ctx.company.company_name || 'Company' },
     });
   } catch (error: any) {
